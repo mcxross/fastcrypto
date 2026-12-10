@@ -66,11 +66,14 @@ use crate::{
 /// The length of a public key in bytes.
 pub const SECP256R1_PUBLIC_KEY_LENGTH: usize = 33;
 
+/// SEC1 tag of the compact point encoding.
+const SEC1_COMPACT_TAG: u8 = 0x05;
+
 /// The length of a private key in bytes.
 pub const SECP256R1_PRIVATE_KEY_LENGTH: usize = 32;
 
 /// The length of a signature in bytes.
-pub const SECP256R1_SIGNATURE_LENTH: usize = 64;
+pub const SECP256R1_SIGNATURE_LENGTH: usize = 64;
 
 /// The key pair bytes length is the same as the private key length. This enforces deserialization to always derive the public key from the private key.
 pub const SECP256R1_KEYPAIR_LENGTH: usize = SECP256R1_PRIVATE_KEY_LENGTH;
@@ -86,6 +89,14 @@ pub const SLIDING_WINDOW_WIDTH: usize = 5;
 pub type DefaultHash = Sha256;
 
 /// Secp256r1 public key.
+///
+/// Encoded as 33 bytes in the SEC1 compressed format,
+/// [SEC1, sec. 2.3.3](https://www.secg.org/sec1-v2.pdf): a tag byte, `0x02` if the y-coordinate is
+/// even and `0x03` if it is odd, followed by the x-coordinate as 32 big-endian bytes.
+/// Note that [ToFromBytes::from_bytes] also accepts the 65-byte uncompressed format (tag `0x04`)
+/// and the 33-byte compact format (tag `0x05`), and that a key decoded from the compact format is
+/// encoded in the compact format again. [Secp256r1PublicKey::from_bytes_strict] rejects the
+/// compact format.
 #[readonly::make]
 #[derive(Debug, Clone)]
 pub struct Secp256r1PublicKey {
@@ -94,6 +105,10 @@ pub struct Secp256r1PublicKey {
 }
 
 /// Secp256r1 private key.
+///
+/// Encoded as the secret scalar in 32 big-endian bytes,
+/// [SEC1, sec. 2.3.7](https://www.secg.org/sec1-v2.pdf). Decoding rejects zero and values not
+/// smaller than the group order.
 #[readonly::make]
 #[derive(SilentDebug, SilentDisplay)]
 pub struct Secp256r1PrivateKey {
@@ -101,17 +116,24 @@ pub struct Secp256r1PrivateKey {
     pub bytes: OnceCell<zeroize::Zeroizing<[u8; SECP256R1_PRIVATE_KEY_LENGTH]>>,
 }
 
-/// Secp256r1 signature.
+/// Secp256r1 ECDSA signature.
+///
+/// Encoded as 64 bytes: r followed by s, each as 32 big-endian bytes. This is the fixed-size format
+/// of [IEEE 1363](https://standards.ieee.org/ieee/1363/2049/), not ASN.1 DER. Decoding rejects r
+/// or s that are zero or not smaller than the group order.
+/// Signing always produces a signature with a low s (s <= n / 2) and verification rejects
+/// signatures with a high s, so for each signature there is only one encoding that verifies.
 #[readonly::make]
 #[derive(Debug, Clone)]
 pub struct Secp256r1Signature {
     pub sig: ExternalSignature,
-    pub bytes: OnceCell<[u8; SECP256R1_SIGNATURE_LENTH]>,
+    pub bytes: OnceCell<[u8; SECP256R1_SIGNATURE_LENGTH]>,
 }
 
 impl std::hash::Hash for Secp256r1PublicKey {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.as_ref().hash(state);
+        // Hash the canonical encoding so that Hash agrees with Eq.
+        self.pubkey.as_ref().to_bytes().hash(state);
     }
 }
 
@@ -169,6 +191,14 @@ generate_bytes_representation!(
     Secp256r1PublicKeyAsBytes
 );
 impl Secp256r1PublicKey {
+    /// Like [ToFromBytes::from_bytes], but rejects the SEC1 compact encoding (prefix `0x05`).
+    pub fn from_bytes_strict(bytes: &[u8]) -> Result<Self, FastCryptoError> {
+        if bytes.first() == Some(&SEC1_COMPACT_TAG) {
+            return Err(FastCryptoError::InvalidInput);
+        }
+        <Self as ToFromBytes>::from_bytes(bytes)
+    }
+
     /// Verify the signature using the given hash function to hash the message.
     pub fn verify_with_hash<H: HashFunction<32>>(
         &self,
@@ -231,6 +261,7 @@ impl AsRef<[u8]> for Secp256r1PublicKey {
 }
 
 impl ToFromBytes for Secp256r1PublicKey {
+    /// Deprecated: use [Secp256r1PublicKey::from_bytes_strict], which rejects the compact encoding.
     fn from_bytes(bytes: &[u8]) -> Result<Self, FastCryptoError> {
         match ExternalPublicKey::try_from(bytes) {
             Ok(pubkey) => Ok(Secp256r1PublicKey {
@@ -301,17 +332,19 @@ impl AsRef<[u8]> for Secp256r1PrivateKey {
 // ZeroizeOnDrop).
 impl zeroize::ZeroizeOnDrop for Secp256r1PrivateKey {}
 
-serialize_deserialize_with_to_from_bytes!(Secp256r1Signature, SECP256R1_SIGNATURE_LENTH);
+serialize_deserialize_with_to_from_bytes!(Secp256r1Signature, SECP256R1_SIGNATURE_LENGTH);
 generate_bytes_representation!(
     Secp256r1Signature,
-    SECP256R1_SIGNATURE_LENTH,
+    SECP256R1_SIGNATURE_LENGTH,
     Secp256r1SignatureAsBytes
 );
 
 impl ToFromBytes for Secp256r1Signature {
     fn from_bytes(bytes: &[u8]) -> Result<Self, FastCryptoError> {
-        if bytes.len() != SECP256R1_SIGNATURE_LENTH {
-            return Err(FastCryptoError::InputLengthWrong(SECP256R1_SIGNATURE_LENTH));
+        if bytes.len() != SECP256R1_SIGNATURE_LENGTH {
+            return Err(FastCryptoError::InputLengthWrong(
+                SECP256R1_SIGNATURE_LENGTH,
+            ));
         }
 
         // This fails if either r or s are zero: https://docs.rs/ecdsa/0.16.6/src/ecdsa/lib.rs.html#209-219.
@@ -327,13 +360,13 @@ impl ToFromBytes for Secp256r1Signature {
 impl Authenticator for Secp256r1Signature {
     type PubKey = Secp256r1PublicKey;
     type PrivKey = Secp256r1PrivateKey;
-    const LENGTH: usize = SECP256R1_SIGNATURE_LENTH;
+    const LENGTH: usize = SECP256R1_SIGNATURE_LENGTH;
 }
 
 impl AsRef<[u8]> for Secp256r1Signature {
     fn as_ref(&self) -> &[u8] {
         self.bytes.get_or_init::<_>(|| {
-            <[u8; SECP256R1_SIGNATURE_LENTH]>::try_from(self.sig.to_bytes().as_slice()).unwrap()
+            <[u8; SECP256R1_SIGNATURE_LENGTH]>::try_from(self.sig.to_bytes().as_slice()).unwrap()
         })
     }
 }
@@ -364,6 +397,8 @@ impl From<&Secp256r1RecoverableSignature> for Secp256r1Signature {
 }
 
 /// Secp256r1 public/private key pair.
+///
+/// Encoded as its private key only, see [Secp256r1PrivateKey].
 #[derive(Debug, PartialEq, Eq)]
 pub struct Secp256r1KeyPair {
     pub public: Secp256r1PublicKey,

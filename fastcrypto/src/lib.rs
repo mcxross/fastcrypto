@@ -28,6 +28,10 @@ pub mod secp256r1_tests;
 #[path = "tests/secp256r1_recoverable_tests.rs"]
 pub mod secp256r1_recoverable_tests;
 
+#[cfg(all(test, feature = "experimental"))]
+#[path = "tests/secp384r1_tests.rs"]
+pub mod secp384r1_tests;
+
 #[cfg(test)]
 #[path = "tests/bls12381_tests.rs"]
 pub mod bls12381_tests;
@@ -52,9 +56,17 @@ pub mod slip10_tests;
 #[path = "tests/encoding_tests.rs"]
 pub mod encoding_tests;
 
-#[cfg(all(test, feature = "experimental"))]
-#[path = "tests/mskr_tests.rs"]
-pub mod mskr_tests;
+#[cfg(test)]
+#[path = "tests/keccak_reference.rs"]
+pub mod keccak_reference;
+
+#[cfg(test)]
+#[path = "tests/ristretto255_reference.rs"]
+pub mod ristretto255_reference;
+
+#[cfg(test)]
+#[path = "tests/ecvrf_reference.rs"]
+pub mod ecvrf_reference;
 
 #[cfg(test)]
 #[path = "tests/ristretto255_tests.rs"]
@@ -122,3 +134,6 @@ pub mod vrf;
 
 #[cfg(feature = "experimental")]
 pub mod bulletproofspp;
+
+#[cfg(feature = "experimental")]
+pub mod secp384r1;

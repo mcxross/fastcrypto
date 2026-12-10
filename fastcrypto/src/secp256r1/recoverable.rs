@@ -27,8 +27,7 @@ use crate::secp256r1::conversion::{
     reduce_bytes,
 };
 use crate::secp256r1::{
-    DefaultHash, Secp256r1KeyPair, Secp256r1PublicKey, Secp256r1Signature, MULTIPLIER,
-    SECP256R1_SIGNATURE_LENTH,
+    DefaultHash, Secp256r1KeyPair, Secp256r1PublicKey, MULTIPLIER, SECP256R1_SIGNATURE_LENGTH,
 };
 use crate::traits::{RecoverableSignature, RecoverableSigner, VerifyRecoverable};
 use crate::{
@@ -43,15 +42,24 @@ use ecdsa::elliptic_curve::subtle::Choice;
 use ecdsa::RecoveryId;
 use once_cell::sync::OnceCell;
 use p256::ecdsa::{Signature as ExternalSignature, VerifyingKey};
-use p256::elliptic_curve::bigint::ArrayEncoding;
+use p256::elliptic_curve::bigint::{ArrayEncoding, CheckedAdd};
 use p256::elliptic_curve::point::DecompressPoint;
 use p256::elliptic_curve::Curve;
 use p256::{AffinePoint, NistP256, U256};
+
+/// The prime p of the secp256r1 field (SEC 2 v2.0, sec. 2.4.2). The p256 crate keeps its
+/// own copy private.
+const FIELD_MODULUS: U256 =
+    U256::from_be_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff");
 use std::fmt::{self, Debug};
 
-pub const SECP256R1_RECOVERABLE_SIGNATURE_LENGTH: usize = SECP256R1_SIGNATURE_LENTH + 1;
+pub const SECP256R1_RECOVERABLE_SIGNATURE_LENGTH: usize = SECP256R1_SIGNATURE_LENGTH + 1;
 
-/// Secp256r1 signature.
+/// Recoverable Secp256r1 ECDSA signature.
+///
+/// Encoded as 65 bytes: the 64-byte encoding of [Secp256r1Signature](crate::secp256r1::Secp256r1Signature) (r followed by s, each as 32
+/// big-endian bytes) followed by the recovery id as a single byte in `0..=3`. Decoding rejects
+/// r or s that are zero or not smaller than the group order and recovery ids above 3.
 #[readonly::make]
 #[derive(Debug, Clone)]
 pub struct Secp256r1RecoverableSignature {
@@ -117,48 +125,6 @@ impl Eq for Secp256r1RecoverableSignature {}
 
 impl_base64_display_fmt!(Secp256r1RecoverableSignature);
 
-impl Secp256r1RecoverableSignature {
-    /// Recover the public key used to create this signature. This assumes the recovery id byte has been set. The hash function `H` is used to hash the message.
-    ///
-    /// An [FastCryptoError::GeneralOpaqueError] is returned if no public keys can be recovered.
-    pub fn try_from_nonrecoverable(
-        signature: &Secp256r1Signature,
-        pk: &Secp256r1PublicKey,
-        message: &[u8],
-    ) -> Result<Self, FastCryptoError> {
-        // Secp256r1Signature::as_bytes is guaranteed to return SECP256R1_SIGNATURE_LENGTH = SECP256R1_RECOVERABLE_SIGNATURE_SIZE - 1 bytes.
-        let mut recoverable_signature_bytes = [0u8; SECP256R1_RECOVERABLE_SIGNATURE_LENGTH];
-        recoverable_signature_bytes[0..SECP256R1_RECOVERABLE_SIGNATURE_LENGTH - 1]
-            .copy_from_slice(signature.as_ref());
-
-        for recovery_id in 0..4 {
-            recoverable_signature_bytes[SECP256R1_RECOVERABLE_SIGNATURE_LENGTH - 1] = recovery_id;
-            let recoverable_signature = <Secp256r1RecoverableSignature as ToFromBytes>::from_bytes(
-                &recoverable_signature_bytes,
-            )?;
-            if pk
-                .verify_recoverable(message, &recoverable_signature)
-                .is_ok()
-            {
-                return Ok(recoverable_signature);
-            }
-        }
-        Err(FastCryptoError::InvalidInput)
-    }
-
-    /// util function to parse wycheproof test key from DER format.
-    #[cfg(test)]
-    pub(crate) fn from_uncompressed(bytes: &[u8]) -> Result<Self, FastCryptoError> {
-        ExternalSignature::try_from(bytes)
-            .map(|sig| Secp256r1RecoverableSignature {
-                sig,
-                recovery_id: 0u8,
-                bytes: OnceCell::new(),
-            })
-            .map_err(|_| FastCryptoError::InvalidInput)
-    }
-}
-
 impl RecoverableSigner for Secp256r1KeyPair {
     type PubKey = Secp256r1PublicKey;
     type Sig = Secp256r1RecoverableSignature;
@@ -189,6 +155,25 @@ impl RecoverableSignature for Secp256r1RecoverableSignature {
         &self,
         msg: &[u8],
     ) -> Result<Secp256r1PublicKey, FastCryptoError> {
+        self.recover_impl::<H>(msg, false)
+    }
+}
+
+impl Secp256r1RecoverableSignature {
+    /// Pre-fix recovery: x(R) = r + n wraps at 2^256 instead of being rejected. Only for Sui to
+    /// replay transactions from before its protocol flag.
+    pub fn recover_with_hash_legacy<H: HashFunction<32>>(
+        &self,
+        msg: &[u8],
+    ) -> Result<Secp256r1PublicKey, FastCryptoError> {
+        self.recover_impl::<H>(msg, true)
+    }
+
+    fn recover_impl<H: HashFunction<32>>(
+        &self,
+        msg: &[u8],
+        legacy: bool,
+    ) -> Result<Secp256r1PublicKey, FastCryptoError> {
         // This is inspired by `recover_verify_key_from_digest_bytes` in the k256@0.11.6 crate with a few alterations.
 
         // Split signature into scalars. Note that this panics if r or s are zero, which is handled
@@ -196,14 +181,19 @@ impl RecoverableSignature for Secp256r1RecoverableSignature {
         let (r, s) = self.sig.split_scalars();
         let v = RecoveryId::from_byte(self.recovery_id).ok_or(FastCryptoError::InvalidInput)?;
 
-        // If the x-coordinate of kR overflowed the curve order, we reconstruct it here. Note that
-        // this does not seem to be done in the k256 implementation.
-        let r_bytes = match v.is_x_reduced() {
-            true => U256::from(r.as_ref())
-                .wrapping_add(&NistP256::ORDER)
-                .to_be_byte_array(),
-            false => r.to_bytes(),
-        };
+        let mut x = U256::from(r.as_ref());
+        if v.is_x_reduced() {
+            // The signer reduced x(R) >= n to r = x(R) - n, so restore x(R) = r + n.
+            x = if legacy {
+                x.wrapping_add(&NistP256::ORDER)
+            } else {
+                // Per SEC 1 v2.0, sec. 4.1.6, step 1.3, this must be < p.
+                Option::<U256>::from(x.checked_add(&NistP256::ORDER))
+                    .filter(|&x| x < FIELD_MODULUS)
+                    .ok_or(FastCryptoError::InvalidSignature)?
+            };
+        }
+        let r_bytes = x.to_be_byte_array();
 
         // Reconstruct y-coordinate from x-coordinate using the given recovery id.
         let big_r = AffinePoint::decompress(&r_bytes, Choice::from(v.is_y_odd() as u8));

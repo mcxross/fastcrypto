@@ -1,0 +1,62 @@
+[package]
+name = "fastcrypto-threshold"
+version = "0.1.1"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Mysten Labs <build@mystenlabs.com>"]
+readme = "README.md"
+description = "Threshold BLS, threshold Schnorr and DKG protocols"
+repository = "https://github.com/MystenLabs/fastcrypto"
+# Lean proofs, see verification/README.md.
+exclude = ["verification"]
+
+[dependencies]
+fastcrypto = { workspace = true, features = ["aes"] }
+
+rand.workspace = true
+serde.workspace = true
+typenum.workspace = true
+sha3.workspace = true
+digest.workspace = true
+bcs.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+fastcrypto-derive.workspace = true
+
+itertools.workspace = true
+hex = "0.4.3"
+tap = { version = "1.0.1", features = [] }
+reed-solomon-erasure = { version = "6.0.0", default-features = false }
+
+[dev-dependencies]
+criterion = "0.5.1"
+generic-tests = "0.1.2"
+
+[[bench]]
+name = "polynomial"
+harness = false
+
+[[bench]]
+name = "dkg"
+harness = false
+
+[[bench]]
+name = "nidkg"
+harness = false
+required-features = ["experimental"]
+
+[[bench]]
+name = "tbls"
+harness = false
+
+[[bench]]
+name = "avss"
+harness = false
+
+[[bench]]
+name = "batch_avss_avid"
+harness = false
+
+[features]
+default = []
+experimental = []

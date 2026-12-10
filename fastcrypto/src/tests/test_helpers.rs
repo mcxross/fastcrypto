@@ -3,8 +3,10 @@
 
 use crate::hash::{HashFunction, Sha256};
 use crate::traits::KeyPair;
+use proptest::strategy::{Strategy, ValueTree};
+use proptest::test_runner::TestRunner;
 use rand::prelude::StdRng;
-use rand::SeedableRng;
+use rand::{RngCore, SeedableRng};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::fmt::Debug;
@@ -74,4 +76,23 @@ pub fn signature_test_inputs_different_msg<KP: KeyPair>() -> DifferentMsgsSignat
         pubkeys,
         signatures,
     }
+}
+
+/// `count` values drawn from a proptest strategy.
+pub fn samples<S: Strategy>(strategy: S, count: usize, runner: &mut TestRunner) -> Vec<S::Value> {
+    (0..count)
+        .map(|_| strategy.new_tree(runner).unwrap().current())
+        .collect()
+}
+
+/// The number of values that satisfy the predicate.
+pub fn count<T>(values: &[T], predicate: impl Fn(&T) -> bool) -> usize {
+    values.iter().filter(|v| predicate(v)).count()
+}
+
+/// Deterministic pseudo-random bytes.
+pub fn random_bytes(seed: u8, len: usize) -> Vec<u8> {
+    let mut bytes = vec![0; len];
+    StdRng::from_seed([seed; 32]).fill_bytes(&mut bytes);
+    bytes
 }

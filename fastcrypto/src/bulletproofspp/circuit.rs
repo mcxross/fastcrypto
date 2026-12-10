@@ -12,21 +12,31 @@
 use crate::error::{FastCryptoError, FastCryptoResult};
 use crate::groups::ristretto255::{RistrettoPoint, RistrettoScalar};
 use crate::groups::{GroupElement, MultiScalarMul, Scalar};
-use crate::pedersen::Range;
+use crate::pedersen::{Blinding, PedersenCommitment, Range};
 use crate::serde_helpers::ToFromByteArray;
 use crate::traits::AllowedRng;
-use std::array::from_fn;
+use std::iter::once;
 
-use crate::bulletproofspp::crs::{dims, Generators, BASE, H_LEN};
-use crate::bulletproofspp::norm_linear::{self, NormLinearProof};
+use crate::bulletproofspp::constraints::Constraints;
+use crate::bulletproofspp::crs::{compatible_with_pedersen_commitments, Generators, BASE, H_LEN};
+use crate::bulletproofspp::laurent::Laurent;
+use crate::bulletproofspp::norm_linear::{self, NormLinearProof, Opening};
 use crate::bulletproofspp::transcript::BpppTranscript;
 use crate::bulletproofspp::util::*;
 
 type S = RistrettoScalar;
 
-/// tau-powers of the blinding constraint entries `hat_c_r`,
-/// slots 1..7. The gap at 4 keeps `C_S` out of the value row.
+/// The exponents `a_j` of `c_r_hat(T)`, see [c]. The gap at 4 keeps `C_S`
+/// out of the value row.
 const CR_POWERS: [i32; H_LEN - 1] = [-1, 1, 2, 3, 5, 6, 7];
+
+/// The powers of `T` of the commitments in
+/// `C(T) = T^{-1}*C_S + C_O + T*C_L + T^2*C_R + T^3*V_hat + P(T)`.
+const C_S_POWER: i32 = -1;
+const C_O_POWER: i32 = 0;
+const C_L_POWER: i32 = 1;
+const C_R_POWER: i32 = 2;
+const V_HAT_POWER: i32 = 3;
 
 /// Circuit proof: the four commitments plus the norm-linear proof.
 /// For 1x64: 4 + 6 group elements + 3 scalars = 416 bytes.
@@ -84,7 +94,10 @@ impl CircuitParams {
         if m == 0 {
             return Err(FastCryptoError::InvalidInput);
         }
-        let (d, n_d, nm) = dims(range, m);
+        let d = range.bits() / BASE.ilog2() as usize;
+        let n_d = m * d;
+        // The BASE - 1 multiplicity slots set the floor.
+        let nm = n_d.max(BASE as usize).next_power_of_two();
         Ok(CircuitParams {
             range,
             m,
@@ -95,308 +108,282 @@ impl CircuitParams {
     }
 }
 
-/// Public constraint blocks, computed from the challenges alone.
-/// One block per committed vector; the shape blocks `cn_v` and `cl_v` are
-/// the exact-form addition. Every linear row is aggregated at its own power
-/// of lambda: value link of `V_i` at `lambda^{i-1}`, shared set membership
-/// at `lambda^M`, the shape row for norm coordinate `k` of `V_i` at
-/// `lambda^{M(k+1)+1+(i-1)}`, and for H-coordinate `m` of `V_i` at
-/// `lambda^{M(nm+m)+1+(i-1)}` — one band of M consecutive powers per
-/// coordinate, one power per input.
-struct Blocks {
-    /// Norm weights `(mu, mu^2, ..., mu^nm)`.
-    bar_mu: Vec<S>,
-    /// Value links: slot `k = d*(i-1)+t` holds `lambda^{i-1} * 16^t / mu^{k+1}`;
-    /// zero at the padding slots `k >= n_d`.
-    cn_l: Vec<S>,
-    /// Set membership + Hadamard: `cn_r[k] = lambda^M / mu^{k+1} + alpha`;
-    /// zero at the padding slots.
-    cn_r: Vec<S>,
-    /// Multiplicities: `cn_o[k] = (k+1)*lambda^M / (alpha*(alpha+k+1)*mu^{k+1})`
-    /// for `k <= 14`; zero above (`m_0` is implicit).
-    cn_o: Vec<S>,
-    /// G-side shape rows: `cn_v[k] = lambda^{M(k+1)+1} / mu^{k+1}`, all slots
-    /// (padding included).
-    cn_v: Vec<S>,
-    /// H-side shape rows: `cl_v[p] = lambda^{M(nm+p)+1}` for `p = 1..7`, zero
-    /// first entry exempting the honest blinding slot.
-    cl_v: Vec<S>,
-    /// Affine terms: `lambda_al = n_d * lambda^M / alpha`,
-    /// `mu_am = sum_{k=1}^{n_d} mu^k` (Hadamard right-hand sides, real digit
-    /// slots only).
-    lambda_al: S,
-    mu_am: S,
-    /// `(1, lambda, ..., lambda^M)`: the per-value aggregation weights.
-    /// Only `lambda^0..lambda^{M-1}` are read outside `compute_blocks`.
-    lambdas: Vec<S>,
+/// The linear constraint vector `c(T) = c_r_hat(T) + cl_v`, with
+/// `c_r_hat(T) = beta*sum_j e_j*T^{a_j}`, `a_j = CR_POWERS[j]`, `e_j` the
+/// `j`-th unit vector and `cl_v` the H shape rows (slot 8 carries only the
+/// shape entry).
+fn c(constraints: &Constraints, beta: S) -> Laurent<Vec<S>> {
+    Laurent::from_terms(once((0, constraints.cl_v.clone())).chain(
+        CR_POWERS.iter().enumerate().map(|(j, &a)| {
+            let mut beta_e_j = vec![S::zero(); H_LEN];
+            beta_e_j[j] = beta;
+            (a, beta_e_j)
+        }),
+    ))
 }
 
-fn compute_blocks(params: &CircuitParams, alpha: S, mu: S, lambda: S) -> FastCryptoResult<Blocks> {
-    let &CircuitParams { m, d, n_d, nm, .. } = params;
-    let mu_inv = mu.inverse()?;
-    // Only two families of lambda-powers are ever read: the per-value weights
-    // `lambda^0..lambda^M`, and the shape-row powers `lambda^{M*j+1}` for
-    // `j = 1..=nm+7`. The dense vector up to `lambda^{M(nm+8)}` that spans
-    // both is quadratic in the batch size and ~99% unread, so build the two
-    // families directly: `shape[j-1] = lambda^{M*j+1}`, stepping by lambda^M.
-    let lambdas = power_vector(lambda, m + 1);
-    let lam_m = lambdas[m];
-    let mut shape = Vec::with_capacity(nm + H_LEN - 1);
-    let mut shape_pow = lambda;
-    for _ in 0..nm + H_LEN - 1 {
-        shape_pow *= lam_m;
-        shape.push(shape_pow);
-    }
-    let base = S::from(BASE);
+/// The opening `(sigma, l, n) = (r[0], (r[1], ..., r[7], 0), n)` of the
+/// commitment `r[0]*G + r[1]*H_0 + ... + r[7]*H_6 + <n, G_vec>` to the norm
+/// vector `n` with blinding `r`, as for `C_O`, `C_L` and `C_R`. The
+/// coefficient of `H_7`, the linear witness, is zero.
+fn message_opening(r: &[S], n: Vec<S>) -> Opening {
+    let mut l = r[1..].to_vec();
+    l.push(S::zero());
+    Opening { sigma: r[0], l, n }
+}
 
-    let mut bar_mu = Vec::with_capacity(nm);
-    let mut cn_l = Vec::with_capacity(nm);
-    let mut cn_r = Vec::with_capacity(nm);
-    let mut cn_v = Vec::with_capacity(nm);
-    let mut mu_am = S::zero();
-    let mut mu_pow = one(); // mu^{k+1}, built incrementally
-    let mut mu_inv_pow = one(); // mu^{-(k+1)}
-    let mut base_pow = one(); // 16^t, reset per value block
-    for k in 0..nm {
-        mu_pow *= mu;
-        mu_inv_pow *= mu_inv;
-        bar_mu.push(mu_pow);
-        if k < n_d {
-            mu_am += mu_pow;
-            if k % d == 0 {
-                base_pow = one();
-            }
-            cn_l.push(lambdas[k / d] * base_pow * mu_inv_pow);
-            base_pow *= base;
-            cn_r.push(lam_m * mu_inv_pow + alpha);
+/// The vector `r` of length `H_LEN` with `r[p] = 0` if `p >= 1` and
+/// `e + CR_POWERS[p-1]` is not in `{-1} ∪ {CR_POWERS[j] - 1 : j = 0..6}`,
+/// and `r[p]` uniformly random otherwise.
+///
+/// `e` is the power of `T` of the commitment in `C(T)`: [C_O_POWER],
+/// [C_L_POWER] or [C_R_POWER]. For `p >= 1`, `f(T)` has the term
+/// `-beta*r[p]*T^{e + CR_POWERS[p-1]}`, and [solve_r_s] sets only the
+/// coefficients of `T^{-1}` and `T^{CR_POWERS[j] - 1}` of `f(T)` to zero.
+fn blinding_vector(rng: &mut impl AllowedRng, e: i32) -> Vec<S> {
+    let mut r = vec![S::rand(rng)];
+    for a in CR_POWERS {
+        let power = e + a;
+        if power == -1 || CR_POWERS.contains(&(power + 1)) {
+            r.push(S::rand(rng));
         } else {
-            cn_l.push(S::zero());
-            cn_r.push(S::zero());
+            r.push(S::zero());
         }
-        cn_v.push(shape[k] * mu_inv_pow);
     }
+    r
+}
 
-    // cn_o via one batch inversion of the denominators alpha*(alpha+j)*mu^j.
-    let bm1 = (BASE - 1) as usize;
-    let denominators: Vec<S> = (0..bm1)
-        .map(|k| alpha * (alpha + S::from(k as u64 + 1)) * bar_mu[k])
+/// The honest reciprocals `(alpha + d_k)^{-1}` of the digits `n_l` on the
+/// real digit slots, zero on the padding.
+fn reciprocals(params: &CircuitParams, n_l: &[S], alpha: S) -> FastCryptoResult<Vec<S>> {
+    let denominators: Vec<S> = n_l[..params.n_d]
+        .iter()
+        .map(|digit| alpha + digit)
         .collect();
-    let inverses = batch_invert(&denominators)?;
-    let mut cn_o: Vec<S> = (0..bm1)
-        .map(|k| S::from(k as u64 + 1) * lam_m * inverses[k])
-        .collect();
-    cn_o.resize(nm, S::zero());
-
-    let lambda_al = S::from(n_d as u64) * lam_m * alpha.inverse()?;
-
-    let mut cl_v = vec![S::zero()];
-    cl_v.extend((1..H_LEN).map(|p| shape[nm + p - 1]));
-
-    Ok(Blocks {
-        bar_mu,
-        cn_l,
-        cn_r,
-        cn_o,
-        cn_v,
-        cl_v,
-        lambda_al,
-        mu_am,
-        lambdas,
-    })
+    Ok(pad_to(&batch_invert(&denominators)?, params.nm))
 }
 
-impl Blocks {
-    /// Coefficients of `p_s(T) = |p_n(T)|^2_mu + 2*(lambda_al + mu_am)*T^3`
-    /// at powers `T^0..T^6`, where
-    /// `p_n(T) = cn_v + T*cn_r + T^2*cn_l + T^3*delta^{-1}*cn_o`.
-    /// Reference formulation kept for the test provers; production code
-    /// evaluates `p_s(tau)` directly and cancels `|p_n|^2` inside `hat_f`.
-    #[cfg(test)]
-    fn ps_coefficients(&self, delta_inv: S) -> [S; 7] {
-        let pn3 = vec_scalar_mul(delta_inv, &self.cn_o);
-        let pn = [&self.cn_v, &self.cn_r, &self.cn_l, &pn3];
-        let pn_weighted: Vec<Vec<S>> = pn.iter().map(|v| hadamard(v, &self.bar_mu)).collect();
-        let mut ps = [S::zero(); 7];
-        for i in 0..pn.len() {
-            for j in i..pn.len() {
-                let ip = inner_product(&pn_weighted[i], pn[j]);
-                ps[i + j] += if i == j { ip } else { ip + ip };
-            }
-        }
-        ps[3] += S::from(2u64) * (self.lambda_al + self.mu_am);
-        ps
-    }
-
-    /// `p_n(tau)` as a vector (verifier side).
-    fn pn_at(&self, tau: S, delta_inv: S) -> Vec<S> {
-        let t2 = tau * tau;
-        let t3di = t2 * tau * delta_inv;
-        (0..self.bar_mu.len())
-            .map(|k| self.cn_v[k] + tau * self.cn_r[k] + t2 * self.cn_l[k] + t3di * self.cn_o[k])
-            .collect()
-    }
-
-    /// The linear constraint vector `c(tau) = hat_c_r(tau) + cl_v`:
-    /// beta-weighted tau-monomials plus the constant H-side shape block
-    /// (slot 8 carries only the shape entry).
-    fn c_at(&self, tau: S, tau_inv: S, beta: S) -> Vec<S> {
-        let max_power = CR_POWERS.iter().fold(0, |m, &a| m.max(a)) as usize;
-        let tau_pows = power_vector(tau, max_power + 1);
-        let mut c: Vec<S> = CR_POWERS
-            .iter()
-            .zip(&self.cl_v)
-            .map(|(&a, &shape)| {
-                let tau_pow = if a < 0 { tau_inv } else { tau_pows[a as usize] };
-                beta * tau_pow + shape
-            })
-            .collect();
-        c.push(self.cl_v[H_LEN - 1]);
-        c
-    }
-}
-
-/// Norm-linear commitment `C_X = r[0]*G + <r[1..8] || l, H> + <n, G_vec>`.
-/// `H_0..H_6` carry the blinding slots 1..7, `H_7` the linear witness.
-fn commit(gens: &Generators, r: &[S], l: S, n: &[S]) -> FastCryptoResult<RistrettoPoint> {
-    debug_assert_eq!(r.len(), H_LEN);
-    debug_assert_eq!(n.len(), gens.g_vec.len());
-    gens.msm(
-        r[0],
-        r[1..].iter().copied().chain(std::iter::once(l)),
-        n.iter().copied(),
-        &[],
-        &[],
-    )
-}
-
-/// A blinding vector of length `H_LEN` with zeros at specific positions and
-/// random values otherwise. Slot `p` of a commitment entering `C(T)` at
-/// `T^e` reaches the error polynomial at row `e + CR_POWERS[p-1]`, so the
-/// slots hitting the value row `T^3`, or rows above `T^6` that no `r_S` slot
-/// cancels, must be zero. Hence, with entry powers 0, 1, 2 for `C_O`, `C_L`,
-/// `C_R`: `r_O` zeros slots `[4, 7]` (rows 3, 7), `r_L` slots `[3, 6, 7]`
-/// (rows 3, 7, 8) and `r_R` slots `[2, 5, 6, 7]` (rows 3, 7, 8, 9).
-fn blinding_vector(rng: &mut impl AllowedRng, zeros: &[usize]) -> Vec<S> {
-    (0..H_LEN)
-        .map(|i| {
-            if zeros.contains(&i) {
-                S::zero()
-            } else {
-                S::rand(rng)
-            }
-        })
-        .collect()
-}
-
-/// Little-endian base-16 digits of `value`, `d` of them.
-fn decompose(value: u64, d: usize) -> Vec<u64> {
-    let bits = BASE.ilog2();
-    (0..d as u32)
-        .map(|t| (value >> (bits * t)) & (BASE - 1))
-        .collect()
-}
-
-/// Shared multiplicities `m_j = |{(i,t) : d_{i,t} = j}|` for `j = 1..15`
-/// (`m_0` implicit).
-fn multiplicities(digits: &[u64]) -> Vec<u64> {
-    let mut m = vec![0u64; (BASE - 1) as usize];
-    for &d in digits {
-        if d > 0 {
-            m[(d - 1) as usize] += 1;
-        }
-    }
-    m
-}
-
-/// Blinding vectors of the committed material: per H slot, the coefficients
-/// of `r(T) = T^{-1} r_S + delta r_O + T r_L + T^2 r_R + T^3 r_V` other than
-/// `r_S`, which is solved from them.
-struct Blindings {
+/// The prover's witness and randomness, chosen before the first challenge.
+struct Witness {
+    /// Input openings `V_i = u_i*G + s_i*H_0`: the values `u_i`...
+    values: Vec<S>,
+    /// ...and the blindings `s_i`.
+    blindings: Vec<S>,
+    /// Entry `i`, if present, adds coordinates outside the `(G, H_0)`-plane
+    /// to `V_i`: on `G_vec`, and on `H_7`. Empty for honest inputs.
+    off_plane: Vec<(Vec<S>, S)>,
+    /// Digits; slot `d*(i-1)+t` holds digit `t` of value `i`, zero beyond `n_d`.
+    n_l: Vec<S>,
+    /// Shared multiplicities `m_1..m_15`, zero-padded.
+    n_o: Vec<S>,
     r_o: Vec<S>,
     r_l: Vec<S>,
     r_r: Vec<S>,
-    r_v: Vec<S>,
+    /// Masks of `C_S`.
+    n_s: Vec<S>,
+    l_s: S,
 }
 
-/// Solve the blinding `r_S` of `C_S` (spec "Choosing r_S") for the error
-/// polynomial `fh`, Laurent coefficients at `T^{-2}..T^6` stored at index
-/// `p+2`.
-fn solve_r_s(
-    blocks: &Blocks,
-    fh: &[S; 9],
-    r: &Blindings,
-    l_s: S,
-    beta: S,
-    delta: S,
-) -> FastCryptoResult<Vec<S>> {
-    // known[p]: T^p coefficient of <c(T), l(T)> - r_0(T) restricted to the
-    // committed material r_O, r_L, r_R, r_V. Slot j's committed component at
-    // T^q meets beta*T^{a_j} at T^{a_j+q}, and the constant shape entry
-    // cl_v[j] at T^q itself. Index p+2; sized for the largest reachable
-    // power a_7 + 3 = 10.
-    let mut known = [S::zero(); 13];
-    for slot in 1..H_LEN {
-        let committed = [
-            (0i32, delta * r.r_o[slot]),
-            (1, r.r_l[slot]),
-            (2, r.r_r[slot]),
-            (3, r.r_v[slot]),
-        ];
-        let a = CR_POWERS[slot - 1];
-        for &(q, coefficient) in &committed {
-            known[(a + q + 2) as usize] += beta * coefficient;
-            known[(q + 2) as usize] += blocks.cl_v[slot - 1] * coefficient;
+impl Witness {
+    /// The honest witness for `values` under `blindings`, with fresh
+    /// blinding and masks.
+    fn new(
+        params: &CircuitParams,
+        rng: &mut impl AllowedRng,
+        values: &[u64],
+        blindings: &[S],
+    ) -> Self {
+        let digits: Vec<u64> = values
+            .iter()
+            .flat_map(|&v| to_digits(v, params.d))
+            .collect();
+        Witness {
+            values: to_scalars(values),
+            blindings: blindings.to_vec(),
+            off_plane: vec![],
+            n_l: pad_to(&to_scalars(&digits), params.nm),
+            n_o: pad_to(&to_scalars(&multiplicities(&digits)), params.nm),
+            r_o: blinding_vector(rng, C_O_POWER),
+            r_l: blinding_vector(rng, C_L_POWER),
+            r_r: blinding_vector(rng, C_R_POWER),
+            n_s: (0..params.nm).map(|_| S::rand(rng)).collect(),
+            l_s: S::rand(rng),
         }
     }
-    known[2] -= delta * r.r_o[0];
-    known[3] -= r.r_l[0];
-    known[4] -= r.r_r[0];
 
-    // Diagonal solve: r_S[j] cancels the error row at T^{a_j - 1}; slot 0
-    // last, with factor -1 (not divided by beta), absorbing the T^{-1}
-    // contributions (row index 1) of the already-solved r_S[2..8] and l_S
-    // through the constant shape entries.
-    let beta_inv = beta.inverse()?;
-    let mut r_s = vec![S::zero(); H_LEN];
-    for slot in 1..H_LEN {
-        let p = CR_POWERS[slot - 1] - 1;
-        r_s[slot] = (fh[(p + 2) as usize] - known[(p + 2) as usize]) * beta_inv;
+    /// The input commitments `V_i`: Pedersen commitments to the values, plus
+    /// any coordinates outside the `(G, H_0)`-plane.
+    fn input_commitments(&self, gens: &Generators) -> FastCryptoResult<Vec<PedersenCommitment>> {
+        debug_assert!(compatible_with_pedersen_commitments(gens));
+        self.values
+            .iter()
+            .zip(&self.blindings)
+            .enumerate()
+            .map(|(i, (v, s))| {
+                let mut commitment = PedersenCommitment::new(v, &Blinding(*s));
+                if let Some((n, l)) = self.off_plane.get(i) {
+                    let mut scalars = n.clone();
+                    scalars.push(*l);
+                    let mut points = gens.g_vec.clone();
+                    points.push(gens.h_vec[H_LEN - 1]);
+                    commitment.0 += RistrettoPoint::multi_scalar_mul(&scalars, &points)?;
+                }
+                Ok(commitment)
+            })
+            .collect()
     }
-    let shape_sum = (2..H_LEN).fold(S::zero(), |acc, j| acc + blocks.cl_v[j - 1] * r_s[j]);
-    r_s[0] = -(fh[1] - known[1] - shape_sum - blocks.cl_v[H_LEN - 1] * l_s);
-    Ok(r_s)
 }
 
-/// The opening `(l(tau), n(tau))` of `C(tau)`: `r(tau)` on the slots 1..7
-/// followed by `tau^{-1} l_S` on `H_7`, and `n_poly` (coefficients at
-/// `T^{-1}..T^3`) evaluated at `tau`.
-fn evaluate_opening(
-    tau: S,
-    tau_inv: S,
-    delta: S,
-    r: &Blindings,
-    r_s: &[S],
+/// The opening `(sigma(T), l(T), n(T))` of the combined commitment
+/// `C(T) = sigma(T)*G + <l(T), H> + <n(T), G_vec>`.
+struct CombinedOpening {
+    sigma: Laurent<S>,
+    l: Laurent<Vec<S>>,
+    n: Laurent<Vec<S>>,
+}
+
+impl CombinedOpening {
+    /// The opening `sum_i T^{p_i}*o_i` of the `terms` `(p_i, o_i)`.
+    fn from_terms(terms: &[(i32, Opening)]) -> Self {
+        CombinedOpening {
+            sigma: Laurent::from_terms(terms.iter().map(|(p, o)| (*p, o.sigma))),
+            l: Laurent::from_terms(terms.iter().map(|(p, o)| (*p, o.l.clone()))),
+            n: Laurent::from_terms(terms.iter().map(|(p, o)| (*p, o.n.clone()))),
+        }
+    }
+
+    /// This opening with the blinding `r_S[0]` and `H` coordinates `h` of
+    /// `C_S` added at `T^{C_S_POWER}`.
+    fn with_r_s(self, r_s0: S, h: Vec<S>) -> Self {
+        CombinedOpening {
+            sigma: self.sigma + Laurent::monomial(C_S_POWER, r_s0),
+            l: self.l + Laurent::monomial(C_S_POWER, h),
+            ..self
+        }
+    }
+
+    /// The opening of `C(tau)`.
+    fn eval(&self, tau: S) -> FastCryptoResult<Opening> {
+        Ok(Opening {
+            sigma: self.sigma.eval(tau)?,
+            l: self.l.eval(tau)?,
+            n: self.n.eval(tau)?,
+        })
+    }
+}
+
+/// The polynomial `f(T) = sigma(T) - <c(T), l(T)> - |n(T)|^2_mu` for the
+/// opening `(sigma(T), l(T), n(T))` of `C(T)`. `C(tau)` satisfies the
+/// norm-linear relation iff `f(tau) = 0`. The `T^3` coefficient is zero iff
+/// the circuit constraints hold.
+fn f(opening: &CombinedOpening, c: &Laurent<Vec<S>>, norm_weights: &[S]) -> Laurent<S> {
+    let CombinedOpening { sigma, l, n } = opening;
+    sigma.clone() - c.inner_product(l) - n.weighted_inner_product(n, norm_weights)
+}
+
+/// The blinding of `C_S` (spec "Choosing r_S"): its `G` coordinate `r_S[0]`
+/// and its `H` coordinates `h = (r_S[1..], l_S)`, such that the
+/// polynomial [f] vanishes at every power of `T` except `T^3`.
+///
+/// The residual `f_bar(T)` is `f(T)` with `r_S = 0` and `l_S = 0`, so
+///   `f(T) = f_bar(T) + T^{-1}*(r_S[0] - <c(T), h>)`.
+/// With `a_j = CR_POWERS[j]`, setting the coefficients of `T^{a_j - 1}` and
+/// `T^{-1}` of `f(T)` to zero gives the linear equations
+///   `beta*h_j = f_bar[T^{a_j - 1}]`  for `j = 0..6`,
+///   `r_S[0] = <cl_v, h> - f_bar[T^{-1}]`,
+/// solved in this order. `l_S = h_7` is free.
+fn solve_r_s(
+    constraints: &Constraints,
+    f_bar: &Laurent<S>,
     l_s: S,
-    n_poly: &[Vec<S>; 5],
-) -> (Vec<S>, Vec<S>) {
-    let t2 = tau * tau;
-    let t3 = t2 * tau;
-    let mut l_tau: Vec<S> = (1..H_LEN)
-        .map(|i| {
-            tau_inv * r_s[i] + delta * r.r_o[i] + tau * r.r_l[i] + t2 * r.r_r[i] + t3 * r.r_v[i]
-        })
+    beta: S,
+) -> FastCryptoResult<(S, Vec<S>)> {
+    let beta_inv = beta.inverse()?;
+    let h: Vec<S> = CR_POWERS
+        .iter()
+        .map(|&a| f_bar.coeff(a - 1) * beta_inv)
+        .chain(once(l_s))
         .collect();
-    l_tau.push(tau_inv * l_s);
-    let n_tau = (0..n_poly[0].len())
-        .map(|k| {
-            tau_inv * n_poly[0][k]
-                + n_poly[1][k]
-                + tau * n_poly[2][k]
-                + t2 * n_poly[3][k]
-                + t3 * n_poly[4][k]
-        })
+    Ok((inner_product(&constraints.cl_v, &h) - f_bar.coeff(-1), h))
+}
+
+/// The opening of the combined commitment
+/// `C(T) = T^{-1}*C_S + C_O + T*C_L + T^2*C_R + T^3*V_hat + P(T)`,
+/// with `P(T) = p_s(T)*G + <p_n(T), G_vec>`, and with the blinding `r_S` and
+/// linear witness `l_S` of `C_S` set to zero, so that [f] of it is the
+/// residual `f_bar(T)` of [solve_r_s]. The mask `n_S` of `C_S` is included.
+/// `n_r` are the committed reciprocals.
+fn opening_without_r_s(
+    params: &CircuitParams,
+    constraints: &Constraints,
+    witness: &Witness,
+    n_r: Vec<S>,
+) -> CombinedOpening {
+    let two = S::from(2u64);
+
+    // The rescaled aggregate input
+    // V_hat = 2*sum_i lambda^{i-1} V_i opens to v_hat on G,
+    // 2*sum_i lambda^{i-1} s_i on H_0 and the off-plane coordinates n_V_hat,
+    // l_V_hat (zero for honest inputs).
+    let weights: Vec<S> = constraints.lambdas[..params.m]
+        .iter()
+        .map(|l| two * l)
         .collect();
-    (l_tau, n_tau)
+    let mut v_hat = Opening {
+        sigma: inner_product(&weights, &witness.values),
+        l: vec![S::zero(); H_LEN],
+        n: vec![S::zero(); params.nm],
+    };
+    v_hat.l[0] = inner_product(&weights, &witness.blindings);
+    for ((n_i, l_i), w) in witness.off_plane.iter().zip(&weights) {
+        v_hat.n = vec_add(&v_hat.n, &vec_scalar_mul(*w, n_i));
+        v_hat.l[H_LEN - 1] += *w * l_i;
+    }
+
+    let CombinedOpening { sigma, l, n } = CombinedOpening::from_terms(&[
+        (
+            C_O_POWER,
+            message_opening(&witness.r_o, witness.n_o.clone()),
+        ),
+        (
+            C_L_POWER,
+            message_opening(&witness.r_l, witness.n_l.clone()),
+        ),
+        (C_R_POWER, message_opening(&witness.r_r, n_r)),
+        (V_HAT_POWER, v_hat),
+    ]);
+
+    let p_n = constraints.p_n();
+    let p_s = p_n.weighted_inner_product(&p_n, &constraints.norm_weights)
+        + Laurent::monomial(3, two * (constraints.lambda_al + constraints.mu_am));
+    CombinedOpening {
+        sigma: sigma + p_s,
+        l,
+        n: n + Laurent::monomial(C_S_POWER, witness.n_s.clone()) + p_n,
+    }
+}
+
+/// Commit to `C_S` (spec "Choosing r_S"): choose its blinding `r_S` so that
+/// [f] of the opening of `C(T)` is zero at every power of `T` except `T^3`.
+/// Returns `C_S` and the opening of `C(T)`.
+fn commit_c_s(
+    gens: &Generators,
+    params: &CircuitParams,
+    constraints: &Constraints,
+    witness: &Witness,
+    n_r: Vec<S>,
+    c: &Laurent<Vec<S>>,
+    beta: S,
+) -> FastCryptoResult<(RistrettoPoint, CombinedOpening)> {
+    let opening = opening_without_r_s(params, constraints, witness, n_r);
+    let f_bar = f(&opening, c, &constraints.norm_weights);
+    let (r_s0, h) = solve_r_s(constraints, &f_bar, witness.l_s, beta)?;
+    let c_s = gens.commit(&Opening {
+        sigma: r_s0,
+        l: h.clone(),
+        n: witness.n_s.clone(),
+    })?;
+    Ok((c_s, opening.with_r_s(r_s0, h)))
 }
 
 /// Prove that every `values[i]` lies in `[0, 2^n_bits)` under the Pedersen
@@ -409,7 +396,7 @@ pub(crate) fn prove(
     rng: &mut impl AllowedRng,
     values: &[u64],
     blindings: &[S],
-) -> FastCryptoResult<(CircuitProof, Vec<RistrettoPoint>)> {
+) -> FastCryptoResult<(CircuitProof, Vec<PedersenCommitment>)> {
     if values.len() != params.m
         || blindings.len() != params.m
         || gens.g_vec.len() != params.nm
@@ -417,38 +404,30 @@ pub(crate) fn prove(
     {
         return Err(FastCryptoError::InvalidInput);
     }
-    let two = S::from(2u64);
+    let witness = Witness::new(params, rng, values, blindings);
+    prove_witness(transcript, gens, params, &witness, &|alpha| {
+        reciprocals(params, &witness.n_l, alpha)
+    })
+}
 
-    let v_commitments: Vec<RistrettoPoint> = values
-        .iter()
-        .zip(blindings)
-        .map(|(&v, s)| {
-            RistrettoPoint::multi_scalar_mul(&[S::from(v), *s], &[gens.g, gens.h_vec[0]])
-        })
-        .collect::<FastCryptoResult<_>>()?;
-
+/// Run the protocol with `witness`, without checking that it is well formed.
+///
+/// `reciprocals_of(alpha)` gives the committed reciprocals: [prove] passes
+/// the honest [reciprocals], and tests pass others.
+fn prove_witness(
+    transcript: &mut BpppTranscript,
+    gens: &Generators,
+    params: &CircuitParams,
+    witness: &Witness,
+    reciprocals_of: &dyn Fn(S) -> FastCryptoResult<Vec<S>>,
+) -> FastCryptoResult<(CircuitProof, Vec<PedersenCommitment>)> {
+    let v_commitments = witness.input_commitments(gens)?;
     transcript.domain_sep(b"bppp_circuit");
-    transcript.append_points(b"V", &v_commitments);
+    transcript.append_commits(b"V", &v_commitments);
 
-    // Step 1: commit digits (C_L) and shared multiplicities (C_O). Slot
-    // d*(i-1)+t holds digit t of value i; slots beyond n_d are zero.
-    let digits: Vec<u64> = values
-        .iter()
-        .flat_map(|&v| decompose(v, params.d))
-        .collect();
-    let n_l = pad_to(
-        &digits.iter().map(|&d| S::from(d)).collect::<Vec<_>>(),
-        params.nm,
-    );
-    let mut n_o: Vec<S> = multiplicities(&digits)
-        .iter()
-        .map(|&m| S::from(m))
-        .collect();
-    n_o.resize(params.nm, S::zero());
-    let r_o = blinding_vector(rng, &[4, 7]);
-    let r_l = blinding_vector(rng, &[3, 6, 7]);
-    let c_l = commit(gens, &r_l, S::zero(), &n_l)?;
-    let c_o = commit(gens, &r_o, S::zero(), &n_o)?;
+    // Step 1: commit digits (C_L) and shared multiplicities (C_O).
+    let c_l = gens.commit(&message_opening(&witness.r_l, witness.n_l.clone()))?;
+    let c_o = gens.commit(&message_opening(&witness.r_o, witness.n_o.clone()))?;
     transcript.append_point(b"C_L", &c_l);
     transcript.append_point(b"C_O", &c_o);
 
@@ -456,87 +435,30 @@ pub(crate) fn prove(
     // multiplicities are committed.
     let alpha = transcript.challenge_scalar(b"alpha");
 
-    // Step 3: reciprocals r_k = (alpha + d_k)^{-1} for the real digit slots
-    // (C_R); padding slots stay zero.
-    let recips = batch_invert(
-        &digits
-            .iter()
-            .map(|&d| alpha + S::from(d))
-            .collect::<Vec<_>>(),
-    )?;
-    let n_r = pad_to(&recips, params.nm);
-    let r_r = blinding_vector(rng, &[2, 5, 6, 7]);
-    let c_r = commit(gens, &r_r, S::zero(), &n_r)?;
+    // Step 3: commit the reciprocals (C_R).
+    let n_r = reciprocals_of(alpha)?;
+    let c_r = gens.commit(&message_opening(&witness.r_r, n_r.clone()))?;
     transcript.append_point(b"C_R", &c_r);
 
-    // Step 4: constraint challenges.
+    // Step 4: constraint challenges. The paper's `delta`, which scales C_O,
+    // is fixed to 1: the shape rows already force the input coordinates it
+    // separates C_O from to zero.
     let rho = transcript.challenge_scalar(b"rho");
     let lambda = transcript.challenge_scalar(b"lambda");
     let beta = transcript.challenge_scalar(b"beta");
-    let delta = transcript.challenge_scalar(b"delta");
     let mu = rho * rho;
-    let delta_inv = delta.inverse()?;
-    let blocks = compute_blocks(params, alpha, mu, lambda)?;
+    let constraints = Constraints::new(params, alpha, mu, lambda)?;
 
-    // Step 5: masks, then solve the blinding r_S of C_S.
-    let n_s: Vec<S> = (0..params.nm).map(|_| S::rand(rng)).collect();
-    let l_s = S::rand(rng);
-    // Rescaled aggregate input hat_V = 2*sum_i lambda^{i-1} V_i:
-    // hat_v = 2*sum lambda^{i-1} v_i, r_V = (0, 2*sum lambda^{i-1} s_i, 0, ...).
-    let v_hat = two
-        * values.iter().enumerate().fold(S::zero(), |acc, (i, &v)| {
-            acc + blocks.lambdas[i] * S::from(v)
-        });
-    let mut r_v = vec![S::zero(); H_LEN];
-    r_v[1] = two
-        * blindings
-            .iter()
-            .enumerate()
-            .fold(S::zero(), |acc, (i, s)| acc + blocks.lambdas[i] * s);
-    let r = Blindings { r_o, r_l, r_r, r_v };
-
-    // Vector coefficients of n(T) = w(T) + p_n(T) at powers T^{-1}..T^3,
-    // split into the witness part w and the public part p_n (the honest
-    // n_hat_V = 0, so T^3 carries only the public block).
-    let delta_n_o = vec_scalar_mul(delta, &n_o);
-    let pn_3 = vec_scalar_mul(delta_inv, &blocks.cn_o);
-    let zero = vec![S::zero(); params.nm];
-    let w = [&n_s, &delta_n_o, &n_l, &n_r, &zero];
-    let pn = [&zero, &blocks.cn_v, &blocks.cn_r, &blocks.cn_l, &pn_3];
-    let n_poly: [Vec<S>; 5] = from_fn(|i| vec_add(w[i], pn[i]));
-
-    // Error polynomial hat_f(T) = p_s(T) + hat_v*T^3 - |n(T)|^2_mu, Laurent
-    // coefficients at T^{-2}..T^6 stored at index p+2. The public square
-    // |p_n(T)|^2 inside p_s cancels against |n(T)|^2, leaving
-    //   hat_f = (hat_v + 2*(lambda_al + mu_am))*T^3 - <w(T), n(T) + p_n(T)>_mu
-    // so only the 4x5 witness-side products are computed.
-    let w_weighted: [Vec<S>; 4] = from_fn(|i| hadamard(w[i], &blocks.bar_mu));
-    let n_plus_pn: [Vec<S>; 5] = from_fn(|i| vec_add(&n_poly[i], pn[i]));
-    let mut fh = [S::zero(); 9];
-    fh[3 + 2] = v_hat + two * (blocks.lambda_al + blocks.mu_am);
-    for (i, w_i) in w_weighted.iter().enumerate() {
-        for (j, s_j) in n_plus_pn.iter().enumerate() {
-            // powers: p_i = i - 1, p_j = j - 1, index (p_i + p_j) + 2 = i + j.
-            fh[i + j] -= inner_product(w_i, s_j);
-        }
-    }
-    // Value row: zero for a valid witness. This checks every block formula
-    // at once.
-    debug_assert_eq!(fh[3 + 2], S::zero(), "value row not zero");
-
-    let r_s = solve_r_s(&blocks, &fh, &r, l_s, beta, delta)?;
-    let c_s = commit(gens, &r_s, l_s, &n_s)?;
+    // Step 5: commit to C_S.
+    let c = c(&constraints, beta);
+    let (c_s, opening) = commit_c_s(gens, params, &constraints, witness, n_r, &c, beta)?;
     transcript.append_point(b"C_S", &c_s);
 
     // Step 6: evaluation point, drawn after every commitment.
     let tau = transcript.challenge_scalar(b"tau");
 
-    // Step 7: evaluate the opening at tau and run the norm-linear argument.
-    let tau_inv = tau.inverse()?;
-    let (l_tau, n_tau) = evaluate_opening(tau, tau_inv, delta, &r, &r_s, l_s, &n_poly);
-    let c_tau = blocks.c_at(tau, tau_inv, beta);
-
-    let nl_proof = norm_linear::prove(transcript, gens, &c_tau, rho, &l_tau, &n_tau)?;
+    // Step 7: evaluate the opening of C(tau) and run the norm-linear argument.
+    let nl_proof = norm_linear::prove(transcript, gens, &c.eval(tau)?, rho, &opening.eval(tau)?)?;
 
     Ok((
         CircuitProof {
@@ -556,13 +478,13 @@ pub(crate) fn verify(
     gens: &Generators,
     params: &CircuitParams,
     proof: &CircuitProof,
-    v_commitments: &[RistrettoPoint],
+    v_commitments: &[PedersenCommitment],
 ) -> FastCryptoResult<()> {
     if v_commitments.len() != params.m || gens.g_vec.len() != params.nm {
         return Err(FastCryptoError::InvalidInput);
     }
     transcript.domain_sep(b"bppp_circuit");
-    transcript.append_points(b"V", v_commitments);
+    transcript.append_commits(b"V", v_commitments);
     transcript.append_point(b"C_L", &proof.c_l);
     transcript.append_point(b"C_O", &proof.c_o);
     let alpha = transcript.challenge_scalar(b"alpha");
@@ -570,45 +492,41 @@ pub(crate) fn verify(
     let rho = transcript.challenge_scalar(b"rho");
     let lambda = transcript.challenge_scalar(b"lambda");
     let beta = transcript.challenge_scalar(b"beta");
-    let delta = transcript.challenge_scalar(b"delta");
     let mu = rho * rho;
-    let delta_inv = delta.inverse()?;
     transcript.append_point(b"C_S", &proof.c_s);
     let tau = transcript.challenge_scalar(b"tau");
-    let tau_inv = tau.inverse()?;
-    let t2 = tau * tau;
-    let t3 = t2 * tau;
+    let tau_pow = |power: i32| Laurent::monomial(power, one()).eval(tau);
 
-    let blocks = compute_blocks(params, alpha, mu, lambda)?;
-    let pn_tau = blocks.pn_at(tau, delta_inv);
+    let constraints = Constraints::new(params, alpha, mu, lambda)?;
+    let p_n_tau = constraints.p_n().eval(tau)?;
     // p_s(tau) = |p_n(tau)|^2_mu + 2*(lambda_al + mu_am)*tau^3, evaluated
-    // directly on pn_tau rather than via the coefficients of p_s(T).
-    let ps_tau =
-        weighted_norm(&pn_tau, mu) + S::from(2u64) * (blocks.lambda_al + blocks.mu_am) * t3;
-    let c_tau = blocks.c_at(tau, tau_inv, beta);
+    // directly on p_n_tau rather than via the coefficients of p_s(T).
+    let p_s_tau = weighted_norm(&p_n_tau, mu)
+        + S::from(2u64) * (constraints.lambda_al + constraints.mu_am) * tau_pow(3)?;
+    let c_tau = c(&constraints, beta).eval(tau)?;
 
     // Combined commitment, decomposed so it joins the norm-linear verifier's
     // single MSM (g_vec is touched only there):
     //   C(tau) = <p_n(tau), G_vec> + p_s(tau)*G
-    //          + tau^{-1}*C_S + delta*C_O + tau*C_L + tau^2*C_R + tau^3*hat_V
-    // with hat_V = 2*sum_i lambda^{i-1} V_i.
-    let two_t3 = S::from(2u64) * t3;
+    //          + tau^{-1}*C_S + C_O + tau*C_L + tau^2*C_R + tau^3*V_hat
+    // with V_hat = 2*sum_i lambda^{i-1} V_i.
     let mut extra = vec![
-        (tau_inv, proof.c_s),
-        (delta, proof.c_o),
-        (tau, proof.c_l),
-        (t2, proof.c_r),
+        (tau_pow(C_S_POWER)?, proof.c_s),
+        (tau_pow(C_O_POWER)?, proof.c_o),
+        (tau_pow(C_L_POWER)?, proof.c_l),
+        (tau_pow(C_R_POWER)?, proof.c_r),
     ];
+    let v_hat_weight = S::from(2u64) * tau_pow(V_HAT_POWER)?;
     for (i, v_i) in v_commitments.iter().enumerate() {
-        extra.push((two_t3 * blocks.lambdas[i], *v_i));
+        extra.push((v_hat_weight * constraints.lambdas[i], v_i.0));
     }
 
     norm_linear::verify(
         transcript,
         gens,
         &c_tau,
-        ps_tau,
-        &pn_tau,
+        p_s_tau,
+        &p_n_tau,
         &extra,
         rho,
         &proof.nl_proof,
@@ -618,6 +536,42 @@ pub(crate) fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_blinding_zero_patterns() {
+        // C_O, C_L and C_R enter C(T) at T^0, T^1 and T^2.
+        let mut rng = rand::thread_rng();
+        let mut zeros = |e| -> Vec<usize> {
+            let r = blinding_vector(&mut rng, e);
+            (0..H_LEN).filter(|&i| r[i] == S::zero()).collect()
+        };
+        assert_eq!(zeros(0), [4, 7]);
+        assert_eq!(zeros(1), [3, 6, 7]);
+        assert_eq!(zeros(2), [2, 5, 6, 7]);
+    }
+
+    #[test]
+    fn test_params_dimensions() {
+        let dims = |range, m| {
+            let p = CircuitParams::new(range, m).unwrap();
+            (p.d, p.n_d, p.nm)
+        };
+        assert_eq!(dims(Range::Bits64, 1), (16, 16, 16));
+        // Fewer digits than the multiplicity floor: nm stays at 16.
+        assert_eq!(dims(Range::Bits16, 1), (4, 4, 16));
+        assert_eq!(dims(Range::Bits32, 1), (8, 8, 16));
+        assert_eq!(dims(Range::Bits8, 1), (2, 2, 16));
+        // Batches, including non-power-of-two digit counts.
+        assert_eq!(dims(Range::Bits16, 2), (4, 8, 16));
+        assert_eq!(dims(Range::Bits16, 4), (4, 16, 16));
+        assert_eq!(dims(Range::Bits16, 5), (4, 20, 32));
+        assert_eq!(dims(Range::Bits16, 8), (4, 32, 32));
+        assert_eq!(dims(Range::Bits32, 8), (8, 64, 64));
+        assert_eq!(dims(Range::Bits64, 16), (16, 256, 256));
+        assert!(CircuitParams::new(Range::Bits64, 0).is_err());
+    }
+    use crate::bulletproofspp::constraints::value_row;
+    use std::array::from_fn;
     use std::sync::Arc;
 
     fn prove_batch(
@@ -627,11 +581,11 @@ mod tests {
         Arc<Generators>,
         CircuitParams,
         CircuitProof,
-        Vec<RistrettoPoint>,
+        Vec<PedersenCommitment>,
     ) {
         let mut rng = rand::thread_rng();
-        let gens = Generators::new(range, values.len()).unwrap();
         let params = CircuitParams::new(range, values.len()).unwrap();
+        let gens = Generators::new(params.nm).unwrap();
         let blindings: Vec<S> = (0..values.len()).map(|_| S::rand(&mut rng)).collect();
         let mut t = BpppTranscript::new(b"test");
         let (proof, v_commitments) =
@@ -643,22 +597,10 @@ mod tests {
         gens: &Generators,
         params: &CircuitParams,
         proof: &CircuitProof,
-        v_commitments: &[RistrettoPoint],
+        v_commitments: &[PedersenCommitment],
     ) -> FastCryptoResult<()> {
         let mut t = BpppTranscript::new(b"test");
         verify(&mut t, gens, params, proof, v_commitments)
-    }
-
-    #[test]
-    fn test_decompose_and_multiplicities() {
-        assert_eq!(decompose(0, 16), vec![0; 16]);
-        let digits = decompose(0x1234, 4);
-        assert_eq!(digits, vec![4, 3, 2, 1]);
-
-        let m = multiplicities(&digits);
-        assert_eq!(m[0], 1); // digit 1
-        assert_eq!(m[3], 1); // digit 4
-        assert_eq!(m.iter().sum::<u64>(), 4);
     }
 
     #[test]
@@ -676,6 +618,64 @@ mod tests {
     /// The spec's batched configurations, with their expected norm-linear
     /// proof shapes (rounds, final n), plus the widths not instantiated
     /// there (8-bit, 64-bit x M).
+    #[test]
+    fn test_honest_f_is_zero() {
+        // For an honest witness, f(T) with the solved r_S vanishes identically: off T^3 by the choice of r_S, and
+        // at T^3 because the constraints hold.
+        let mut rng = rand::thread_rng();
+        for (range, m) in [(Range::Bits64, 1), (Range::Bits16, 4), (Range::Bits8, 3)] {
+            let params = CircuitParams::new(range, m).unwrap();
+            let values: Vec<u64> = (0..m)
+                .map(|_| rand::Rng::gen::<u64>(&mut rng) & range.max_value())
+                .collect();
+            let witness = honest_witness(&params, &values);
+            let [alpha, mu, lambda, beta] = from_fn(|_| S::rand(&mut rng));
+            let constraints = Constraints::new(&params, alpha, mu, lambda).unwrap();
+            let n_r = reciprocals(&params, &witness.n_l, alpha).unwrap();
+            let c = c(&constraints, beta);
+            let opening_without_r_s =
+                opening_without_r_s(&params, &constraints, &witness, n_r.clone());
+            assert!(!f(&opening_without_r_s, &c, &constraints.norm_weights).is_zero());
+
+            let gens = Generators::new(params.nm).unwrap();
+            let (_, opening) =
+                commit_c_s(&gens, &params, &constraints, &witness, n_r, &c, beta).unwrap();
+            assert!(f(&opening, &c, &constraints.norm_weights).is_zero());
+        }
+    }
+
+    #[test]
+    fn test_value_row_matches_the_paper() {
+        // For any witness with inputs on the (G, H_0)-plane, the T^3
+        // coefficient of f(T) is the value row (29)-(30).
+        let mut rng = rand::thread_rng();
+        for (range, m) in [(Range::Bits64, 1), (Range::Bits16, 4), (Range::Bits8, 3)] {
+            let params = CircuitParams::new(range, m).unwrap();
+            let [alpha, mu, lambda, beta] = from_fn(|_| S::rand(&mut rng));
+            let mut random = |len: usize| (0..len).map(|_| S::rand(&mut rng)).collect::<Vec<S>>();
+            let mut witness = honest_witness(&params, &vec![0; m]);
+            witness.values = random(m);
+            witness.n_l = random(params.nm);
+            witness.n_o = random(params.nm);
+            let n_r = random(params.nm);
+
+            let constraints = Constraints::new(&params, alpha, mu, lambda).unwrap();
+            let opening = opening_without_r_s(&params, &constraints, &witness, n_r.clone());
+            let f_bar = f(&opening, &c(&constraints, beta), &constraints.norm_weights);
+            let value_row = value_row(
+                &params,
+                alpha,
+                mu,
+                lambda,
+                &witness.values,
+                &witness.n_l,
+                &n_r,
+                &witness.n_o,
+            );
+            assert_eq!(f_bar.coeff(3), value_row);
+        }
+    }
+
     #[test]
     fn test_roundtrip_batched_configs() {
         let mut rng = rand::thread_rng();
@@ -725,8 +725,8 @@ mod tests {
     #[test]
     fn test_out_of_range_rejected() {
         let mut rng = rand::thread_rng();
-        let gens = Generators::new(Range::Bits16, 2).unwrap();
         let params = CircuitParams::new(Range::Bits16, 2).unwrap();
+        let gens = Generators::new(params.nm).unwrap();
         let blindings = vec![S::rand(&mut rng), S::rand(&mut rng)];
         let mut t = BpppTranscript::new(b"test");
         assert_eq!(
@@ -743,7 +743,7 @@ mod tests {
         // Wrong commitment: to another value, or shifted off the
         // (G, H_0)-plane.
         for shift in [gens.g, gens.g_vec[15], gens.h_vec[H_LEN - 1]] {
-            let bad = vec![v_commitments[0] + shift];
+            let bad = vec![PedersenCommitment(v_commitments[0].0 + shift)];
             assert!(verify_batch(&gens, &params, &proof, &bad).is_err());
         }
 
@@ -776,217 +776,47 @@ mod tests {
         assert!(verify(&mut t, &gens, &params, &proof, &v_commitments).is_err());
     }
 
-    /// A junk direction outside the (G, H_0)-plane of the statement
-    /// commitment.
-    enum Junk {
-        /// A component on `G_vec[slot]`.
-        Norm(usize),
-        /// A component on `H_7` (the linear-witness base).
-        Linear,
-    }
-
-    /// A freely chosen witness for the cheating prover below. The honest
-    /// prover derives all of these from `values`; a cheater may pick any of
-    /// them, so soundness must come from the circuit and not from the
-    /// prover's own well-formedness checks.
-    struct Cheat {
-        /// Committed values, as arbitrary field elements (not just `u64`).
-        values: Vec<S>,
-        /// Digits committed in `C_L`, length `nm`.
-        n_l: Vec<S>,
-        /// Multiplicities committed in `C_O`, length `nm`.
-        n_o: Vec<S>,
-        /// Reciprocals committed in `C_R`. `None` derives the honest
-        /// `(alpha + n_l[k])^{-1}` on the real digit slots, zero on padding.
-        n_r: Option<Vec<S>>,
-        /// Values forced into the padding slots (`k >= n_d`) of `C_R` after
-        /// the honest reciprocals are derived, leaving the real digit slots
-        /// correct. `alpha` is drawn mid-protocol, so this is the only way to
-        /// keep the real slots honest while cheating on the padding.
-        n_r_padding: Option<Vec<S>>,
-        /// Slots of `r_L` forced nonzero, breaking the spec's zero pattern.
-        r_l_nonzero: Vec<usize>,
-        /// A component outside the `(G, H_0)`-plane added to the first
-        /// statement commitment `V_0`, i.e. a forged `V_0' = v*G + s*H_0 + junk`.
-        junk: Option<Junk>,
-    }
-
-    /// The witness an honest prover would build for `values`.
-    fn honest_witness(params: &CircuitParams, values: &[u64]) -> Cheat {
-        let digits: Vec<u64> = values
-            .iter()
-            .flat_map(|&v| decompose(v, params.d))
-            .collect();
-        let scalars = |v: &[u64]| v.iter().map(|&x| S::from(x)).collect::<Vec<_>>();
-        Cheat {
-            values: scalars(values),
-            n_l: pad_to(&scalars(&digits), params.nm),
-            n_o: pad_to(&scalars(&multiplicities(&digits)), params.nm),
-            n_r: None,
-            n_r_padding: None,
-            r_l_nonzero: vec![],
-            junk: None,
-        }
-    }
-
-    /// The honest prover with the witness-derivation steps replaced by the
-    /// caller's choices. The `r_S` solve is left intact, so the cheater still
-    /// cancels every blinded error row it is able to; a rejection therefore
-    /// comes from the circuit constraints, which are aggregated into the
-    /// `T^3` row that no `r_S` slot can reach. A `junk` component of `V_0`
-    /// is opened honestly at `T^3`: the unconstrained protocol accepts that,
-    /// the shape blocks pair it into the value row.
-    fn prove_cheating(
-        transcript: &mut BpppTranscript,
-        gens: &Generators,
-        params: &CircuitParams,
-        rng: &mut impl AllowedRng,
-        blindings: &[S],
-        cheat: &Cheat,
-    ) -> FastCryptoResult<(CircuitProof, Vec<RistrettoPoint>)> {
-        let two = S::from(2u64);
-        let mut v_commitments: Vec<RistrettoPoint> = cheat
-            .values
-            .iter()
-            .zip(blindings)
-            .map(|(v, s)| RistrettoPoint::multi_scalar_mul(&[*v, *s], &[gens.g, gens.h_vec[0]]))
-            .collect::<FastCryptoResult<_>>()?;
-        // Coordinates of hat_V = 2*sum_i lambda^{i-1} V_i outside the
-        // (G, H_0)-plane; the junk sits on V_0, so its weight is 2.
-        let mut n_v_hat = vec![S::zero(); params.nm];
-        let mut l_v_hat = S::zero();
-        match cheat.junk {
-            Some(Junk::Norm(slot)) => {
-                v_commitments[0] += gens.g_vec[slot];
-                n_v_hat[slot] = two;
-            }
-            Some(Junk::Linear) => {
-                v_commitments[0] += gens.h_vec[H_LEN - 1];
-                l_v_hat = two;
-            }
-            None => {}
-        }
-
-        transcript.domain_sep(b"bppp_circuit");
-        transcript.append_points(b"V", &v_commitments);
-
-        let (n_l, n_o) = (cheat.n_l.clone(), cheat.n_o.clone());
-        let r_o = blinding_vector(rng, &[4, 7]);
-        let mut r_l = blinding_vector(rng, &[3, 6, 7]);
-        for &slot in &cheat.r_l_nonzero {
-            r_l[slot] = S::rand(rng);
-        }
-        let c_l = commit(gens, &r_l, S::zero(), &n_l)?;
-        let c_o = commit(gens, &r_o, S::zero(), &n_o)?;
-        transcript.append_point(b"C_L", &c_l);
-        transcript.append_point(b"C_O", &c_o);
-        let alpha = transcript.challenge_scalar(b"alpha");
-
-        let mut n_r = match &cheat.n_r {
-            Some(v) => v.clone(),
-            None => pad_to(
-                &batch_invert(
-                    &n_l[..params.n_d]
-                        .iter()
-                        .map(|d| alpha + d)
-                        .collect::<Vec<_>>(),
-                )?,
-                params.nm,
-            ),
-        };
-        if let Some(padding) = &cheat.n_r_padding {
-            n_r[params.n_d..].copy_from_slice(&padding[params.n_d..]);
-        }
-        let r_r = blinding_vector(rng, &[2, 5, 6, 7]);
-        let c_r = commit(gens, &r_r, S::zero(), &n_r)?;
-        transcript.append_point(b"C_R", &c_r);
-
-        let rho = transcript.challenge_scalar(b"rho");
-        let lambda = transcript.challenge_scalar(b"lambda");
-        let beta = transcript.challenge_scalar(b"beta");
-        let delta = transcript.challenge_scalar(b"delta");
-        let mu = rho * rho;
-        let delta_inv = delta.inverse()?;
-        let blocks = compute_blocks(params, alpha, mu, lambda)?;
-        let ps = blocks.ps_coefficients(delta_inv);
-
-        let n_s: Vec<S> = (0..params.nm).map(|_| S::rand(rng)).collect();
-        let l_s = S::rand(rng);
-        let v_hat = two
-            * cheat
-                .values
-                .iter()
-                .enumerate()
-                .fold(S::zero(), |acc, (i, v)| acc + blocks.lambdas[i] * v);
-        let mut r_v = vec![S::zero(); H_LEN];
-        r_v[1] = two
-            * blindings
-                .iter()
-                .enumerate()
-                .fold(S::zero(), |acc, (i, s)| acc + blocks.lambdas[i] * s);
-        let r = Blindings { r_o, r_l, r_r, r_v };
-
-        // n(T) with the junk opening at T^3 alongside the public block.
-        let n_poly: [Vec<S>; 5] = [
-            n_s.clone(),
-            vec_add(&vec_scalar_mul(delta, &n_o), &blocks.cn_v),
-            vec_add(&n_l, &blocks.cn_r),
-            vec_add(&n_r, &blocks.cn_l),
-            vec_add(&vec_scalar_mul(delta_inv, &blocks.cn_o), &n_v_hat),
-        ];
-
-        let n_weighted: Vec<Vec<S>> = n_poly.iter().map(|v| hadamard(v, &blocks.bar_mu)).collect();
-        let mut fh = [S::zero(); 9];
-        for (p, &c) in ps.iter().enumerate() {
-            fh[p + 2] += c;
-        }
-        fh[3 + 2] += v_hat;
-        for i in 0..n_poly.len() {
-            for j in i..n_poly.len() {
-                let ip = inner_product(&n_weighted[i], &n_poly[j]);
-                fh[i + j] -= if i == j { ip } else { ip + ip };
-            }
-        }
-        // No value-row assertion: for an invalid witness it is nonzero, which
-        // is exactly what the verifier must catch.
-
-        let r_s = solve_r_s(&blocks, &fh, &r, l_s, beta, delta)?;
-        let c_s = commit(gens, &r_s, l_s, &n_s)?;
-        transcript.append_point(b"C_S", &c_s);
-        let tau = transcript.challenge_scalar(b"tau");
-
-        let tau_inv = tau.inverse()?;
-        let (mut l_tau, n_tau) = evaluate_opening(tau, tau_inv, delta, &r, &r_s, l_s, &n_poly);
-        // The junk on H_7 is opened at T^3 alongside the honest l_S.
-        *l_tau.last_mut().unwrap() += tau * tau * tau * l_v_hat;
-        let c_tau = blocks.c_at(tau, tau_inv, beta);
-
-        let nl_proof = norm_linear::prove(transcript, gens, &c_tau, rho, &l_tau, &n_tau)?;
-        Ok((
-            CircuitProof {
-                c_l,
-                c_o,
-                c_r,
-                c_s,
-                nl_proof,
-            },
-            v_commitments,
-        ))
-    }
-
-    /// Run the cheating prover and verify its output. `Ok(())` means the
-    /// cheat was accepted.
-    fn run_cheat(range: Range, cheat: &Cheat) -> FastCryptoResult<()> {
+    /// The honest witness for `values`, with random input blindings. The
+    /// soundness tests below alter it into a cheating one: a cheater may
+    /// pick every component freely, so soundness must come from the circuit
+    /// and not from the prover's own well-formedness checks.
+    fn honest_witness(params: &CircuitParams, values: &[u64]) -> Witness {
         let mut rng = rand::thread_rng();
-        let m = cheat.values.len();
-        let gens = Generators::new(range, m).unwrap();
+        let blindings: Vec<S> = (0..values.len()).map(|_| S::rand(&mut rng)).collect();
+        Witness::new(params, &mut rng, values, &blindings)
+    }
+
+    /// Run the prover with `witness` (and `bad_reciprocals` in place of the
+    /// honest reciprocals, if given), and verify its output. `Ok(())` means the
+    /// witness was accepted. The `r_S` solve is left intact, so a cheater
+    /// still cancels every blinded error row it is able to; a rejection
+    /// therefore comes from the circuit constraints, which are aggregated into
+    /// the `T^3` row that no `r_S` slot can reach.
+    fn run_cheat_with(
+        range: Range,
+        witness: &Witness,
+        bad_reciprocals: Option<&dyn Fn(S) -> FastCryptoResult<Vec<S>>>,
+    ) -> FastCryptoResult<()> {
+        let m = witness.values.len();
         let params = CircuitParams::new(range, m).unwrap();
-        let blindings: Vec<S> = (0..m).map(|_| S::rand(&mut rng)).collect();
+        let gens = Generators::new(params.nm).unwrap();
         let mut t = BpppTranscript::new(b"test");
-        let (proof, v_commitments) =
-            prove_cheating(&mut t, &gens, &params, &mut rng, &blindings, cheat).unwrap();
+        let honest = |alpha| reciprocals(&params, &witness.n_l, alpha);
+        let (proof, v_commitments) = prove_witness(
+            &mut t,
+            &gens,
+            &params,
+            witness,
+            bad_reciprocals.unwrap_or(&honest),
+        )
+        .unwrap();
         let mut t = BpppTranscript::new(b"test");
         verify(&mut t, &gens, &params, &proof, &v_commitments)
+    }
+
+    /// [run_cheat_with] with the honest reciprocals of the committed digits.
+    fn run_cheat(range: Range, witness: &Witness) -> FastCryptoResult<()> {
+        run_cheat_with(range, witness, None)
     }
 
     /// Control: with the honest witness the cheating prover is the honest
@@ -1056,8 +886,8 @@ mod tests {
         let params = CircuitParams::new(Range::Bits64, 1).unwrap();
 
         let mut negative = honest_witness(&params, &[0]);
-        negative.values = vec![S::zero() - one()];
-        negative.n_l[0] = S::zero() - one(); // d_0 = -1, so sum d_t*16^t = -1
+        negative.values = vec![-one()];
+        negative.n_l[0] = -one(); // d_0 = -1, so sum d_t*16^t = -1
         assert!(run_cheat(Range::Bits64, &negative).is_err());
 
         // Half the group order: not representable by 16 base-16 digits.
@@ -1075,6 +905,7 @@ mod tests {
     #[test]
     fn test_malformed_witness_rejected() {
         let params = CircuitParams::new(Range::Bits16, 1).unwrap();
+        let mut rng = rand::thread_rng();
 
         // Digits of a different (in-range) value than the one committed.
         let mut wrong_digits = honest_witness(&params, &[100]);
@@ -1087,15 +918,13 @@ mod tests {
         assert!(run_cheat(Range::Bits16, &wrong_mult).is_err());
 
         // Reciprocals unrelated to the digits.
-        let mut rng = rand::thread_rng();
-        let mut wrong_recip = honest_witness(&params, &[0x1234]);
-        wrong_recip.n_r = Some((0..params.nm).map(|_| S::rand(&mut rng)).collect());
-        assert!(run_cheat(Range::Bits16, &wrong_recip).is_err());
+        let honest = honest_witness(&params, &[0x1234]);
+        let random: Vec<S> = (0..params.nm).map(|_| S::rand(&mut rng)).collect();
+        assert!(run_cheat_with(Range::Bits16, &honest, Some(&|_| Ok(random.clone()))).is_err());
 
         // Reciprocals of zero, the one value that is never a valid inverse.
-        let mut zero_recip = honest_witness(&params, &[0x1234]);
-        zero_recip.n_r = Some(vec![S::zero(); params.nm]);
-        assert!(run_cheat(Range::Bits16, &zero_recip).is_err());
+        let zeros = vec![S::zero(); params.nm];
+        assert!(run_cheat_with(Range::Bits16, &honest, Some(&|_| Ok(zeros.clone()))).is_err());
 
         // Digits permuted within the value: the positional 16^t weighting of
         // the value link must catch it (0x1234 vs 0x1243).
@@ -1106,12 +935,12 @@ mod tests {
         // Blinding outside the spec's zero pattern: r_L[6] feeds a row above
         // T^6 that no r_S slot can cancel.
         let mut bad_blinding = honest_witness(&params, &[0x1234]);
-        bad_blinding.r_l_nonzero = vec![6];
+        bad_blinding.r_l[6] = S::rand(&mut rng);
         assert!(run_cheat(Range::Bits16, &bad_blinding).is_err());
 
         // r_L[3] would land directly in the value row.
         let mut value_row_blinding = honest_witness(&params, &[0x1234]);
-        value_row_blinding.r_l_nonzero = vec![3];
+        value_row_blinding.r_l[3] = S::rand(&mut rng);
         assert!(run_cheat(Range::Bits16, &value_row_blinding).is_err());
     }
 
@@ -1172,40 +1001,47 @@ mod tests {
     fn test_padding_pair_reaches_the_value_row() {
         let params = CircuitParams::new(Range::Bits16, 1).unwrap();
         let mut rng = rand::thread_rng();
+        let mut random_padding =
+            || -> Vec<S> { (params.n_d..params.nm).map(|_| S::rand(&mut rng)).collect() };
+        // Honest reciprocals on the real digit slots, `padding` beyond them.
+        let with_padding = |witness: &Witness, padding: Vec<S>| {
+            let n_l = witness.n_l.clone();
+            move |alpha| {
+                let mut n_r = reciprocals(&params, &n_l, alpha)?;
+                n_r[params.n_d..].copy_from_slice(&padding);
+                Ok(n_r)
+            }
+        };
+
         for _ in 0..8 {
             // Padding pairs cannot rescue an out-of-range value.
             let mut cheat = honest_witness(&params, &[0]);
             cheat.values = vec![S::from(1u64 << 16)];
-            let mut n_r = vec![S::zero(); params.nm];
-            for (digit, recip) in cheat.n_l[params.n_d..]
-                .iter_mut()
-                .zip(&mut n_r[params.n_d..])
-            {
-                *digit = S::rand(&mut rng);
-                *recip = S::rand(&mut rng);
-            }
-            cheat.n_r_padding = Some(n_r);
-            assert!(run_cheat(Range::Bits16, &cheat).is_err());
+            cheat.n_l[params.n_d..].copy_from_slice(&random_padding());
+            let padding = random_padding();
+            let recips = with_padding(&cheat, padding.clone());
+            assert!(run_cheat_with(Range::Bits16, &cheat, Some(&recips)).is_err());
 
             // Nor are they free for an honest value: the pair perturbs the
             // value row, which no `r_S` slot can absorb.
             cheat.values = vec![S::zero()];
-            assert!(run_cheat(Range::Bits16, &cheat).is_err());
+            let recips = with_padding(&cheat, padding);
+            assert!(run_cheat_with(Range::Bits16, &cheat, Some(&recips)).is_err());
         }
 
         // Zeroing either half of every pair restores acceptance, confirming
         // that it is the product and not the slot that matters.
+        let zeros = vec![S::zero(); params.nm - params.n_d];
         for zero_digits in [true, false] {
             let mut cheat = honest_witness(&params, &[1234]);
-            let mut n_r = vec![S::zero(); params.nm];
-            for (digit, recip) in cheat.n_l[params.n_d..]
-                .iter_mut()
-                .zip(&mut n_r[params.n_d..])
-            {
-                *(if zero_digits { recip } else { digit }) = S::rand(&mut rng);
-            }
-            cheat.n_r_padding = Some(n_r);
-            assert!(run_cheat(Range::Bits16, &cheat).is_ok());
+            let padding = if zero_digits {
+                random_padding()
+            } else {
+                cheat.n_l[params.n_d..].copy_from_slice(&random_padding());
+                zeros.clone()
+            };
+            let recips = with_padding(&cheat, padding);
+            assert!(run_cheat_with(Range::Bits16, &cheat, Some(&recips)).is_ok());
         }
     }
 
@@ -1216,12 +1052,18 @@ mod tests {
     #[test]
     fn test_forged_commitment_rejected() {
         let params = CircuitParams::new(Range::Bits64, 1).unwrap();
-        let forged = |junk| Cheat {
-            junk: Some(junk),
+        let forged = |n_junk: Vec<S>, l_junk: S| Witness {
+            off_plane: vec![(n_junk, l_junk)],
             ..honest_witness(&params, &[42])
         };
-        assert!(run_cheat(Range::Bits64, &forged(Junk::Norm(15))).is_err());
-        assert!(run_cheat(Range::Bits64, &forged(Junk::Norm(0))).is_err());
-        assert!(run_cheat(Range::Bits64, &forged(Junk::Linear)).is_err());
+        let unit = |slot: usize| {
+            let mut v = vec![S::zero(); params.nm];
+            v[slot] = one();
+            v
+        };
+        let zero_n = vec![S::zero(); params.nm];
+        assert!(run_cheat(Range::Bits64, &forged(unit(15), S::zero())).is_err());
+        assert!(run_cheat(Range::Bits64, &forged(unit(0), S::zero())).is_err());
+        assert!(run_cheat(Range::Bits64, &forged(zero_n, one())).is_err());
     }
 }

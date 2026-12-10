@@ -1,8 +1,9 @@
 // Copyright (c) 2022, Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Scalar-vector helpers shared by the BP++ modules.
+//! Scalar-vector and digit helpers shared by the BP++ modules.
 
+use crate::bulletproofspp::crs::BASE;
 use crate::error::{FastCryptoError, FastCryptoResult};
 use crate::groups::ristretto255::RistrettoScalar;
 use crate::groups::{GroupElement, Scalar};
@@ -56,6 +57,11 @@ pub(crate) fn weighted_norm(n: &[RistrettoScalar], mu: RistrettoScalar) -> Ristr
     weighted_inner_product(n, n, mu)
 }
 
+/// The scalars `(x_0, x_1, ...)` of the integers `xs`.
+pub(crate) fn to_scalars(xs: &[u64]) -> Vec<RistrettoScalar> {
+    xs.iter().map(|&x| RistrettoScalar::from(x)).collect()
+}
+
 /// Power vector `(1, x, x^2, ..., x^{n-1})`.
 pub(crate) fn power_vector(x: RistrettoScalar, n: usize) -> Vec<RistrettoScalar> {
     let mut v = Vec::with_capacity(n);
@@ -65,16 +71,6 @@ pub(crate) fn power_vector(x: RistrettoScalar, n: usize) -> Vec<RistrettoScalar>
         cur *= x;
     }
     v
-}
-
-/// Even-indexed elements `(v_0, v_2, v_4, ...)`.
-pub(crate) fn even_elements<T: Copy>(v: &[T]) -> Vec<T> {
-    v.iter().step_by(2).copied().collect()
-}
-
-/// Odd-indexed elements `(v_1, v_3, v_5, ...)`.
-pub(crate) fn odd_elements<T: Copy>(v: &[T]) -> Vec<T> {
-    v.iter().skip(1).step_by(2).copied().collect()
 }
 
 /// Component-wise sum `a + b`.
@@ -128,6 +124,27 @@ pub(crate) fn batch_invert(inputs: &[RistrettoScalar]) -> FastCryptoResult<Vec<R
     Ok(out)
 }
 
+/// The `d` least significant digits of `value` in base [BASE], little-endian.
+/// [BASE] must be a power of 2.
+pub(crate) fn to_digits(value: u64, d: usize) -> Vec<u64> {
+    let bits = BASE.ilog2();
+    (0..d as u32)
+        .map(|t| (value >> (bits * t)) & (BASE - 1))
+        .collect()
+}
+
+/// Shared multiplicities `m_j = |{(i,t) : d_{i,t} = j}|` of the digits for
+/// `j = 1, ..., BASE - 1` (`m_0` implicit), with [BASE] the digit base.
+pub(crate) fn multiplicities(digits: &[u64]) -> Vec<u64> {
+    let mut m = vec![0u64; (BASE - 1) as usize];
+    for &digit in digits {
+        if digit > 0 {
+            m[(digit - 1) as usize] += 1;
+        }
+    }
+    m
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,11 +165,11 @@ mod tests {
         assert_eq!(weighted_norm(&a, mu), s(2 + 4 * 4 + 9 * 8));
 
         // Pre-weighting identity used throughout the protocol:
-        // <a, b>_mu = <a ∘ bar_mu, b> with bar_mu = (mu, mu^2, ...).
-        let bar_mu = vec_scalar_mul(mu, &power_vector(mu, a.len()));
+        // <a, b>_mu = <a ∘ norm_weights, b> with norm_weights = (mu, mu^2, ...).
+        let norm_weights = vec_scalar_mul(mu, &power_vector(mu, a.len()));
         assert_eq!(
             weighted_inner_product(&a, &b, mu),
-            inner_product(&hadamard(&a, &bar_mu), &b)
+            inner_product(&hadamard(&a, &norm_weights), &b)
         );
     }
 
@@ -160,13 +177,6 @@ mod tests {
     fn test_power_vector() {
         assert_eq!(power_vector(s(3), 4), vec![s(1), s(3), s(9), s(27)]);
         assert!(power_vector(s(3), 0).is_empty());
-    }
-
-    #[test]
-    fn test_even_odd_split() {
-        let v = vec![s(0), s(1), s(2), s(3), s(4)];
-        assert_eq!(even_elements(&v), vec![s(0), s(2), s(4)]);
-        assert_eq!(odd_elements(&v), vec![s(1), s(3)]);
     }
 
     #[test]
@@ -182,5 +192,17 @@ mod tests {
 
         let with_zero = vec![s(1), s(0), s(2)];
         assert!(batch_invert(&with_zero).is_err());
+    }
+
+    #[test]
+    fn test_to_digits_and_multiplicities() {
+        assert_eq!(to_digits(0, 16), vec![0; 16]);
+        let digits = to_digits(0x1234, 4);
+        assert_eq!(digits, vec![4, 3, 2, 1]);
+
+        let m = multiplicities(&digits);
+        assert_eq!(m[0], 1); // digit 1
+        assert_eq!(m[3], 1); // digit 4
+        assert_eq!(m.iter().sum::<u64>(), 4);
     }
 }

@@ -25,7 +25,7 @@ use x509_parser::{certificate::X509Certificate, prelude::FromDer};
 
 #[cfg(test)]
 #[path = "tests/nitro_attestation_tests.rs"]
-mod nitro_attestation_tests;
+pub(crate) mod nitro_attestation_tests;
 
 /// Maximum length of the certificate chain. This is to limit the absolute upper bound on execution.
 const MAX_CERT_CHAIN_LENGTH: usize = 10;
@@ -757,7 +757,7 @@ fn verify_cert_chain(cert_chain: &[&[u8]], now_ms: u64) -> Result<(), NitroAttes
         }
 
         if i != 0 {
-            // all ca certs must have basic contraint, must be critical, ca flag must be true,
+            // all ca certs must have basic constraint, must be critical, ca flag must be true,
             // pathLenConstraint is optional but if present must be checked.
             if let Ok(Some(bc)) = cert.basic_constraints() {
                 if !bc.critical || !bc.value.ca {

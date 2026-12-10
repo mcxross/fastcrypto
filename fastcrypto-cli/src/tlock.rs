@@ -1,5 +1,6 @@
 // Copyright (c) 2022, Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
+#![forbid(unsafe_code)]
 
 use clap::Parser;
 use fastcrypto::error::{FastCryptoError, FastCryptoResult};
@@ -55,7 +56,7 @@ struct VerifyArguments {
     signature: String,
 }
 
-/// An encryption of 32 bytes message following https://eprint.iacr.org/2023/189.pdf.
+/// An encryption of 32 bytes message following <https://eprint.iacr.org/2023/189.pdf>.
 #[derive(Serialize, Deserialize, Debug)]
 struct Encryption {
     u: bls12381::G2Element,

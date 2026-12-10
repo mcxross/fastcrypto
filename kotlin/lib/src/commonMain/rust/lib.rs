@@ -21,7 +21,7 @@ use fastcrypto::secp256r1::recoverable::{
 };
 use fastcrypto::secp256r1::{
     Secp256r1KeyPair, Secp256r1PublicKey, Secp256r1Signature, SECP256R1_PRIVATE_KEY_LENGTH,
-    SECP256R1_PUBLIC_KEY_LENGTH, SECP256R1_SIGNATURE_LENTH,
+    SECP256R1_PUBLIC_KEY_LENGTH, SECP256R1_SIGNATURE_LENGTH,
 };
 use fastcrypto::traits::{
     KeyPair, RecoverableSignature, RecoverableSigner, Signer, ToFromBytes, VerifyingKey,
@@ -731,7 +731,7 @@ mod tests {
         SECP256K1_PRIVATE_KEY_LENGTH, SECP256K1_PUBLIC_KEY_LENGTH, SECP256K1_SIGNATURE_LENGTH,
     };
     use fastcrypto::secp256r1::{
-        SECP256R1_PRIVATE_KEY_LENGTH, SECP256R1_PUBLIC_KEY_LENGTH, SECP256R1_SIGNATURE_LENTH,
+        SECP256R1_PRIVATE_KEY_LENGTH, SECP256R1_PUBLIC_KEY_LENGTH, SECP256R1_SIGNATURE_LENGTH,
     };
     use fastcrypto_zkp::dummy_circuits::DummyCircuit;
 
@@ -898,7 +898,7 @@ mod tests {
         assert_eq!(kp.private_key.len(), SECP256R1_PRIVATE_KEY_LENGTH);
 
         let signature = secp256r1_sign(kp.private_key.clone(), message.clone()).unwrap();
-        assert_eq!(signature.len(), SECP256R1_SIGNATURE_LENTH);
+        assert_eq!(signature.len(), SECP256R1_SIGNATURE_LENGTH);
         let verified = secp256r1_verify(kp.public_key.clone(), message, signature).unwrap();
         assert!(verified);
     }
@@ -909,7 +909,7 @@ mod tests {
         let kp = secp256r1_generate_keypair();
 
         let signature = secp256r1_sign_sha3_256(kp.private_key.clone(), message.clone()).unwrap();
-        assert_eq!(signature.len(), SECP256R1_SIGNATURE_LENTH);
+        assert_eq!(signature.len(), SECP256R1_SIGNATURE_LENGTH);
         assert!(secp256r1_verify_sha3_256(
             kp.public_key.clone(),
             message.clone(),
@@ -1034,7 +1034,7 @@ pub fn secp256r1_verify(
     message: Vec<u8>,
     signature: Vec<u8>,
 ) -> Result<bool, FastCryptoFfiError> {
-    ensure_len(signature.len(), SECP256R1_SIGNATURE_LENTH)?;
+    ensure_len(signature.len(), SECP256R1_SIGNATURE_LENGTH)?;
     let normalized_public_key = normalize_secp256r1_public_key(&public_key, true)?;
     let pk = Secp256r1PublicKey::from_bytes(&normalized_public_key)?;
     let sig = Secp256r1Signature::from_bytes(&signature)?;
@@ -1048,7 +1048,7 @@ pub fn secp256r1_verify_sha3_256(
     message: Vec<u8>,
     signature: Vec<u8>,
 ) -> Result<bool, FastCryptoFfiError> {
-    ensure_len(signature.len(), SECP256R1_SIGNATURE_LENTH)?;
+    ensure_len(signature.len(), SECP256R1_SIGNATURE_LENGTH)?;
     let normalized_public_key = normalize_secp256r1_public_key(&public_key, true)?;
     let pk = Secp256r1PublicKey::from_bytes(&normalized_public_key)?;
     let sig = Secp256r1Signature::from_bytes(&signature)?;

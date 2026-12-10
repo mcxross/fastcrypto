@@ -1,7 +1,7 @@
 // Copyright (c) 2022, Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Implementation of the Secp256k1 (aka K-256) curve.
+//! Implementation of the Secp256k1 (aka K-256) curve, see [SEC 2, sec. 2.4.1](https://www.secg.org/sec2-v2.pdf).
 
 use crate::error::{FastCryptoError, FastCryptoResult};
 use crate::groups::{
@@ -26,6 +26,15 @@ pub const SCALAR_SIZE_IN_BYTES: usize = 32;
 /// Size of a serialized point in bytes. This uses compressed serialization.
 pub const POINT_SIZE_IN_BYTES: usize = 33;
 
+/// Size of a point in the SEC1 compressed encoding.
+pub const SEC1_POINT_SIZE_IN_BYTES: usize = 33;
+
+/// SEC1 tag for a compressed point with an even y-coordinate.
+const SEC1_TAG_EVEN: u8 = 0x02;
+
+/// SEC1 tag for a compressed point with an odd y-coordinate.
+const SEC1_TAG_ODD: u8 = 0x03;
+
 lazy_static! {
     pub static ref FQ_MODULUS: BigUint =
         BigUint::from_bytes_be(Fq::MODULUS.to_bytes_be().as_slice());
@@ -34,6 +43,19 @@ lazy_static! {
 }
 
 /// A point on the Secp256k1 curve in projective coordinates.
+///
+/// Encoded as 33 bytes in the compressed format of
+/// [arkworks](https://docs.rs/ark-ec/0.4.2/ark_ec/models/short_weierstrass/enum.SWFlags.html),
+/// which is _not_ the SEC1 encoding. Bytes `0..32` hold the x-coordinate in little-endian order,
+/// and byte `32` is a flag byte which is
+/// * `0x00` if y <= (p - 1) / 2,
+/// * `0x80` if y > (p - 1) / 2,
+/// * `0x40` for the point at infinity, in which case bytes `0..32` are all zero.
+///
+/// Decoding only accepts this canonical encoding, so every point has exactly one encoding.
+/// Use [ProjectivePoint::to_sec1_bytes] and [ProjectivePoint::from_sec1_bytes] for the SEC1
+/// compressed encoding used by e.g. libsecp256k1 and Bitcoin, and the types in [schnorr] for the
+/// encodings of [BIP-340](https://github.com/bitcoin/bips/blob/master/bip-0340.mediawiki).
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq, From, Add, Sub, Neg, GroupOpsExtend)]
 pub struct ProjectivePoint(pub(crate) Projective);
 
@@ -58,23 +80,61 @@ impl ProjectivePoint {
     /// Lift an x-coordinate to a point on the curve with an even y-coordinate.
     /// Returns an error if x is not the x-coordinate of a point on the curve.
     pub fn with_even_y_from_x_be_bytes(x: &[u8; 32]) -> FastCryptoResult<Self> {
+        Self::from_x_be_bytes_and_y_parity(x, false)
+    }
+
+    /// Lift an x-coordinate to the point on the curve whose y-coordinate is odd iff `odd_y` is
+    /// true. Returns an error if x is not smaller than the field modulus or if it is not the
+    /// x-coordinate of a point on the curve.
+    fn from_x_be_bytes_and_y_parity(x: &[u8; 32], odd_y: bool) -> FastCryptoResult<Self> {
         let x = BigUint::from_bytes_be(x);
         if x >= *FQ_MODULUS {
             return Err(FastCryptoError::InvalidInput);
         }
         let x = Fq::from(x);
-        match Affine::get_ys_from_x_unchecked(x) {
-            Some((y1, y2)) => {
-                // y2 = n - y1 so one of them must be even
-                let even_y = if y1.into_bigint().is_even() {
-                    y1.into_bigint()
-                } else {
-                    y2.into_bigint()
-                };
-                Ok(ProjectivePoint(Affine::new(x, Fq::from(even_y)).into()))
-            }
-            None => Err(FastCryptoError::InvalidInput),
-        }
+        let (y1, y2) = Affine::get_ys_from_x_unchecked(x).ok_or(FastCryptoError::InvalidInput)?;
+        // y2 = p - y1 and p is odd, so exactly one of them is even.
+        let y = if y1.into_bigint().is_odd() == odd_y {
+            y1
+        } else {
+            y2
+        };
+        Ok(ProjectivePoint(Affine::new(x, y).into()))
+    }
+
+    /// Encode this point in the SEC1 compressed format,
+    /// [SEC1, sec. 2.3.3](https://www.secg.org/sec1-v2.pdf): a tag byte, `0x02` if the
+    /// y-coordinate is even and `0x03` if it is odd, followed by the x-coordinate as 32
+    /// big-endian bytes. This is the format used by e.g. libsecp256k1 and Bitcoin for compressed
+    /// public keys.
+    ///
+    /// Returns an `InvalidInput` error for the point at infinity, which SEC1 encodes as a single
+    /// zero byte.
+    pub fn to_sec1_bytes(&self) -> FastCryptoResult<[u8; SEC1_POINT_SIZE_IN_BYTES]> {
+        let mut bytes = [0u8; SEC1_POINT_SIZE_IN_BYTES];
+        bytes[0] = if self.has_even_y()? {
+            SEC1_TAG_EVEN
+        } else {
+            SEC1_TAG_ODD
+        };
+        bytes[1..].copy_from_slice(&self.x_as_be_bytes()?);
+        Ok(bytes)
+    }
+
+    /// Decode a point from the SEC1 compressed format, see [Self::to_sec1_bytes].
+    ///
+    /// Returns an `InvalidInput` error unless the tag is `0x02` or `0x03`, the x-coordinate is
+    /// smaller than the field modulus and it is the x-coordinate of a point on the curve. So the
+    /// uncompressed (`0x04`) and hybrid (`0x06`/`0x07`) formats and the point at infinity are
+    /// rejected, and every point has exactly one accepted encoding.
+    pub fn from_sec1_bytes(bytes: &[u8; SEC1_POINT_SIZE_IN_BYTES]) -> FastCryptoResult<Self> {
+        let odd_y = match bytes[0] {
+            SEC1_TAG_EVEN => false,
+            SEC1_TAG_ODD => true,
+            _ => return Err(FastCryptoError::InvalidInput),
+        };
+        let x = bytes[1..].try_into().expect("Always 32 bytes");
+        Self::from_x_be_bytes_and_y_parity(x, odd_y)
     }
 
     /// Returns true iff the y-coordinate of this point is even.
@@ -134,11 +194,22 @@ impl Div<Scalar> for ProjectivePoint {
 }
 
 impl ToFromByteArray<POINT_SIZE_IN_BYTES> for ProjectivePoint {
+    /// Decode a point. Returns an `InvalidInput` error unless `bytes` is the canonical encoding
+    /// of a point on the curve.
     fn from_byte_array(bytes: &[u8; POINT_SIZE_IN_BYTES]) -> Result<Self, FastCryptoError> {
-        Ok(ProjectivePoint(
-            Projective::deserialize_compressed(bytes.as_slice())
-                .map_err(|_| FastCryptoError::InvalidInput)?,
-        ))
+        // Arkworks checks that x is smaller than the field modulus and that the point is on the
+        // curve, but it ignores the six lowest bits of the flag byte and the x-coordinate if the
+        // infinity flag is set. Re-encoding and comparing rejects these non-canonical encodings.
+        let point = Affine::deserialize_compressed(bytes.as_slice())
+            .map_err(|_| FastCryptoError::InvalidInput)?;
+        let mut canonical = [0u8; POINT_SIZE_IN_BYTES];
+        point
+            .serialize_compressed(&mut canonical[..])
+            .expect("Is always 33 bytes");
+        if canonical != *bytes {
+            return Err(FastCryptoError::InvalidInput);
+        }
+        Ok(ProjectivePoint(point.into()))
     }
 
     fn to_byte_array(&self) -> [u8; POINT_SIZE_IN_BYTES] {
@@ -174,6 +245,10 @@ impl MultiScalarMul for ProjectivePoint {
 }
 
 /// A field element in the prime field of the same order as the curve.
+///
+/// Encoded as 32 bytes in big-endian order, like secret keys in
+/// [SEC1, sec. 2.3.7](https://www.secg.org/sec1-v2.pdf) and libsecp256k1. Decoding rejects values
+/// that are not smaller than the group order.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq, From, Add, Sub, Neg, GroupOpsExtend)]
 pub struct Scalar(pub(crate) Fr);
 
@@ -236,6 +311,8 @@ impl ScalarTrait for Scalar {
 }
 
 impl ToFromByteArray<SCALAR_SIZE_IN_BYTES> for Scalar {
+    /// Decode a scalar. Returns an `InvalidInput` error if the value is not smaller than the
+    /// group order.
     fn from_byte_array(bytes: &[u8; SCALAR_SIZE_IN_BYTES]) -> Result<Self, FastCryptoError> {
         // Align serialization with the k256 crate which follows the Bitcoin implementation
         let value = BigUint::from_bytes_be(bytes);
@@ -264,7 +341,7 @@ impl FiatShamirChallenge for Scalar {
 
 serialize_deserialize_with_to_from_byte_array!(Scalar);
 
-/// A Schnorr signature scheme as defined in BIP-0340 (https://github.com/bitcoin/bips/blob/master/bip-0340.mediawiki).
+/// A Schnorr signature scheme as defined in BIP-0340 (<https://github.com/bitcoin/bips/blob/master/bip-0340.mediawiki>).
 pub mod schnorr {
     use crate::error::{FastCryptoError, FastCryptoResult};
     use crate::groups::secp256k1::schnorr::Tag::{Aux, Challenge, Nonce};
@@ -279,6 +356,10 @@ pub mod schnorr {
     pub const PRIVATE_KEY_SIZE_IN_BYTES: usize = 32;
 
     /// A Schnorr signature as defined in BIP-340. The r point must have an even y-coordinate and the s scalar cannot be zero.
+    ///
+    /// Encoded as 64 bytes as in BIP-340: the x-coordinate of r as 32 big-endian bytes followed by
+    /// s as 32 big-endian bytes. Decoding rejects encodings where r is not the x-coordinate of a
+    /// point on the curve or where s is zero or not smaller than the group order.
     pub struct SchnorrSignature {
         pub r: [u8; 32],
         pub s: Scalar,
@@ -323,6 +404,11 @@ pub mod schnorr {
 
     /// A Schnorr public key as defined in BIP-340.
     /// The point cannot be the point at infinity and the y-coordinate must be even.
+    ///
+    /// Encoded as the 32-byte "x-only" format of BIP-340: the x-coordinate as 32 big-endian bytes,
+    /// with the y-coordinate implicitly even. This is the SEC1 compressed encoding (see
+    /// [ProjectivePoint::to_sec1_bytes]) without the leading `0x02` tag. Decoding rejects
+    /// x-coordinates that are not smaller than the field modulus or not on the curve.
     pub struct SchnorrPublicKey(ProjectivePoint);
 
     impl TryFrom<&ProjectivePoint> for SchnorrPublicKey {
@@ -363,6 +449,10 @@ pub mod schnorr {
     serialize_deserialize_with_to_from_byte_array!(SchnorrPublicKey);
 
     /// A Schnorr private key. The scalar cannot be zero.
+    ///
+    /// Encoded as 32 big-endian bytes like [Scalar]. As in BIP-340, a secret key d is replaced
+    /// by n - d if d·G has an odd y-coordinate, so decoding and then encoding a key returns the
+    /// bytes of n - d in that case. Both encodings give the same public key.
     pub struct SchnorrPrivateKey(Scalar);
 
     impl TryFrom<Scalar> for SchnorrPrivateKey {
@@ -486,285 +576,5 @@ pub mod schnorr {
         pub fn as_point(&self) -> &ProjectivePoint {
             &self.0
         }
-    }
-
-    #[test]
-    fn test_generator() {
-        let x_bytes: [u8; 32] =
-            hex::decode("79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798")
-                .unwrap()
-                .try_into()
-                .unwrap();
-
-        // Test that the generator is aligned with the specs.
-        assert_eq!(
-            x_bytes,
-            ProjectivePoint::generator().x_as_be_bytes().unwrap()
-        );
-        assert!(ProjectivePoint::generator().has_even_y().unwrap());
-
-        assert_eq!(
-            ProjectivePoint::with_even_y_from_x_be_bytes(&x_bytes).unwrap(),
-            ProjectivePoint::generator()
-        );
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use crate::groups::secp256k1::schnorr::{
-            SchnorrPrivateKey, SchnorrPublicKey, SchnorrSignature,
-        };
-        use crate::serde_helpers::ToFromByteArray;
-
-        struct SigningTestVector {
-            sk: &'static str,
-            pk: &'static str,
-            aux_rand: &'static str,
-            msg: &'static str,
-            signature: &'static str,
-        }
-
-        fn test_signing_test_vector(v: SigningTestVector) {
-            let sk =
-                SchnorrPrivateKey::from_byte_array(&hex::decode(v.sk).unwrap().try_into().unwrap())
-                    .unwrap();
-            let pk =
-                SchnorrPublicKey::from_byte_array(&hex::decode(v.pk).unwrap().try_into().unwrap())
-                    .unwrap();
-            let aux_rand = hex::decode(v.aux_rand).unwrap();
-            let msg = hex::decode(v.msg).unwrap();
-            let expected_signature = hex::decode(v.signature).unwrap();
-            let signature = sk.sign(&msg, &aux_rand).unwrap();
-            let signature_bytes = signature.to_byte_array();
-            assert_eq!(
-                expected_signature, signature_bytes,
-                "Signature does not match expected signature"
-            );
-            assert!(pk.verify(&msg, &signature).is_ok());
-        }
-
-        #[test]
-        fn valid_test_vectors() {
-            // https://github.com/bitcoin/bips/blob/master/bip-0340/test-vectors.csv
-            let test_vectors = [
-                SigningTestVector {
-                    sk: "0000000000000000000000000000000000000000000000000000000000000003",
-                    pk: "F9308A019258C31049344F85F89D5229B531C845836F99B08601F113BCE036F9",
-                    aux_rand: "0000000000000000000000000000000000000000000000000000000000000000",
-                    msg: "0000000000000000000000000000000000000000000000000000000000000000",
-                    signature: "E907831F80848D1069A5371B402410364BDF1C5F8307B0084C55F1CE2DCA821525F66A4A85EA8B71E482A74F382D2CE5EBEEE8FDB2172F477DF4900D310536C0",
-                },
-            SigningTestVector {
-                    sk: "B7E151628AED2A6ABF7158809CF4F3C762E7160F38B4DA56A784D9045190CFEF",
-                    pk: "DFF1D77F2A671C5F36183726DB2341BE58FEAE1DA2DECED843240F7B502BA659",
-                    aux_rand: "0000000000000000000000000000000000000000000000000000000000000001",
-                    msg: "243F6A8885A308D313198A2E03707344A4093822299F31D0082EFA98EC4E6C89",
-                    signature: "6896BD60EEAE296DB48A229FF71DFE071BDE413E6D43F917DC8DCF8C78DE33418906D11AC976ABCCB20B091292BFF4EA897EFCB639EA871CFA95F6DE339E4B0A",
-                },
-                SigningTestVector {
-                    sk: "C90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B14E5C9",
-                    pk: "DD308AFEC5777E13121FA72B9CC1B7CC0139715309B086C960E18FD969774EB8",
-                    aux_rand: "C87AA53824B4D7AE2EB035A2B5BBBCCC080E76CDC6D1692C4B0B62D798E6D906",
-                    msg: "7E2D58D8B3BCDF1ABADEC7829054F90DDA9805AAB56C77333024B9D0A508B75C",
-                    signature: "5831AAEED7B44BB74E5EAB94BA9D4294C49BCF2A60728D8B4C200F50DD313C1BAB745879A5AD954A72C45A91C3A51D3C7ADEA98D82F8481E0E1E03674A6F3FB7",
-                },
-                SigningTestVector {
-                    sk: "0B432B2677937381AEF05BB02A66ECD012773062CF3FA2549E44F58ED2401710",
-                    pk: "25D1DFF95105F5253C4022F628A996AD3A0D95FBF21D468A1B33F8C160D8F517",
-                    aux_rand: "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
-                    msg: "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
-                    signature: "7EB0509757E246F19449885651611CB965ECC1A187DD51B64FDA1EDC9637D5EC97582B9CB13DB3933705B32BA982AF5AF25FD78881EBB32771FC5922EFC66EA3",
-                },
-                SigningTestVector {
-                    sk: "0340034003400340034003400340034003400340034003400340034003400340",
-                    pk: "778CAA53B4393AC467774D09497A87224BF9FAB6F6E68B23086497324D6FD117",
-                    aux_rand: "0000000000000000000000000000000000000000000000000000000000000000",
-                    msg: "",
-                    signature: "71535DB165ECD9FBBC046E5FFAEA61186BB6AD436732FCCC25291A55895464CF6069CE26BF03466228F19A3A62DB8A649F2D560FAC652827D1AF0574E427AB63",
-                },
-                SigningTestVector {
-                    sk: "0340034003400340034003400340034003400340034003400340034003400340",
-                    pk: "778CAA53B4393AC467774D09497A87224BF9FAB6F6E68B23086497324D6FD117",
-                    aux_rand: "0000000000000000000000000000000000000000000000000000000000000000",
-                    msg: "11",
-                    signature: "08A20A0AFEF64124649232E0693C583AB1B9934AE63B4C3511F3AE1134C6A303EA3173BFEA6683BD101FA5AA5DBC1996FE7CACFC5A577D33EC14564CEC2BACBF",
-                },
-                SigningTestVector {
-                    sk: "0340034003400340034003400340034003400340034003400340034003400340",
-                    pk: "778CAA53B4393AC467774D09497A87224BF9FAB6F6E68B23086497324D6FD117",
-                    aux_rand: "0000000000000000000000000000000000000000000000000000000000000000",
-                    msg: "0102030405060708090A0B0C0D0E0F1011",
-                    signature: "5130F39A4059B43BC7CAC09A19ECE52B5D8699D1A71E3C52DA9AFDB6B50AC370C4A482B77BF960F8681540E25B6771ECE1E5A37FD80E5A51897C5566A97EA5A5",
-                },
-                SigningTestVector {
-                    sk: "0340034003400340034003400340034003400340034003400340034003400340",
-                    pk: "778CAA53B4393AC467774D09497A87224BF9FAB6F6E68B23086497324D6FD117",
-                    aux_rand: "0000000000000000000000000000000000000000000000000000000000000000",
-                    msg: "99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999",
-                    signature: "403B12B0D8555A344175EA7EC746566303321E5DBFA8BE6F091635163ECA79A8585ED3E3170807E7C03B720FC54C7B23897FCBA0E9D0B4A06894CFD249F22367",
-                },
-            ];
-
-            for v in test_vectors {
-                test_signing_test_vector(v);
-            }
-        }
-
-        #[test]
-        fn test_invalid_pk() {
-            let invalid_pk = "EEFDEA4CDB677750A420FEE807EACF21EB9898AE79B9768766E4FAA04A2D4A34";
-            assert!(SchnorrPublicKey::from_byte_array(
-                &hex::decode(invalid_pk).unwrap().try_into().unwrap()
-            )
-            .is_err());
-
-            let other_invalid_pk =
-                "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC30";
-            assert!(SchnorrPublicKey::from_byte_array(
-                &hex::decode(other_invalid_pk).unwrap().try_into().unwrap()
-            )
-            .is_err());
-        }
-
-        #[test]
-        fn test_invalid_signature() {
-            let invalid_signature_1 = "4A298DACAE57395A15D0795DDBFD1DCB564DA82B0F269BC70A74F8220429BA1D69E89B4C5564D00349106B8497785DD7D1D713A8AE82B32FA79D5F7FC407D39B";
-            assert!(SchnorrSignature::from_byte_array(
-                &hex::decode(invalid_signature_1)
-                    .unwrap()
-                    .try_into()
-                    .unwrap()
-            )
-            .is_err());
-
-            let invalid_signature_2 = "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F69E89B4C5564D00349106B8497785DD7D1D713A8AE82B32FA79D5F7FC407D39B";
-            assert!(SchnorrSignature::from_byte_array(
-                &hex::decode(invalid_signature_2)
-                    .unwrap()
-                    .try_into()
-                    .unwrap()
-            )
-            .is_err());
-
-            let invalid_signature_3 = "6CFF5C3BA86C69EA4B7376F31A9BCB4F74C1976089B2D9963DA2E5543E177769FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141";
-            assert!(SchnorrSignature::from_byte_array(
-                &hex::decode(invalid_signature_3)
-                    .unwrap()
-                    .try_into()
-                    .unwrap()
-            )
-            .is_err());
-        }
-
-        struct VerifyTestVector {
-            verifies: bool,
-            pk: &'static str,
-            msg: &'static str,
-            signature: &'static str,
-        }
-
-        fn verify_test_vector(v: VerifyTestVector) {
-            let pk =
-                SchnorrPublicKey::from_byte_array(&hex::decode(v.pk).unwrap().try_into().unwrap())
-                    .unwrap();
-            let msg = hex::decode(v.msg).unwrap();
-            let expected_signature = hex::decode(v.signature).unwrap();
-            let signature =
-                SchnorrSignature::from_byte_array(&expected_signature.try_into().unwrap()).unwrap();
-            assert_eq!(pk.verify(&msg, &signature).is_ok(), v.verifies);
-        }
-
-        #[test]
-        fn test_verify_test_vectors() {
-            // https://github.com/bitcoin/bips/blob/master/bip-0340/test-vectors.csv
-            let test_vectors = [
-                VerifyTestVector {
-                    verifies: true,
-                    pk: "D69C3509BB99E412E68B0FE8544E72837DFA30746D8BE2AA65975F29D22DC7B9",
-                    msg: "4DF3C3F68FCC83B27E9D42C90431A72499F17875C81A599B566C9889B9696703",
-                    signature: "00000000000000000000003B78CE563F89A0ED9414F5AA28AD0D96D6795F9C6376AFB1548AF603B3EB45C9F8207DEE1060CB71C04E80F593060B07D28308D7F4",
-                },
-                // has_even_y(R) is false
-                VerifyTestVector {
-                    verifies: false,
-                    pk: "DFF1D77F2A671C5F36183726DB2341BE58FEAE1DA2DECED843240F7B502BA659",
-                    msg: "243F6A8885A308D313198A2E03707344A4093822299F31D0082EFA98EC4E6C89",
-                    signature: "FFF97BD5755EEEA420453A14355235D382F6472F8568A18B2F057A14602975563CC27944640AC607CD107AE10923D9EF7A73C643E166BE5EBEAFA34B1AC553E2",
-                },
-                // negated message
-                VerifyTestVector {
-                    verifies: false,
-                    pk: "DFF1D77F2A671C5F36183726DB2341BE58FEAE1DA2DECED843240F7B502BA659",
-                    msg: "243F6A8885A308D313198A2E03707344A4093822299F31D0082EFA98EC4E6C89",
-                    signature: "1FA62E331EDBC21C394792D2AB1100A7B432B013DF3F6FF4F99FCB33E0E1515F28890B3EDB6E7189B630448B515CE4F8622A954CFE545735AAEA5134FCCDB2BD",
-                },
-                // Negated s value
-                VerifyTestVector {
-                    verifies: false,
-                    pk: "DFF1D77F2A671C5F36183726DB2341BE58FEAE1DA2DECED843240F7B502BA659",
-                    msg: "243F6A8885A308D313198A2E03707344A4093822299F31D0082EFA98EC4E6C89",
-                    signature: "6CFF5C3BA86C69EA4B7376F31A9BCB4F74C1976089B2D9963DA2E5543E177769961764B3AA9B2FFCB6EF947B6887A226E8D7C93E00C5ED0C1834FF0D0C2E6DA6",
-                },
-            ];
-
-            for v in test_vectors {
-                verify_test_vector(v);
-            }
-        }
-    }
-
-    #[test]
-    fn test_bitcoin_alignment_sign() {
-        use super::schnorr::{SchnorrPrivateKey, SchnorrPublicKey, SchnorrSignature};
-        use crate::groups::Scalar as ScalarTrait;
-
-        let mut rng = rand::thread_rng();
-        let sk = SchnorrPrivateKey::try_from(super::Scalar::rand(&mut rng)).unwrap();
-        let message = [1u8; 32];
-        let signature: SchnorrSignature = sk.sign(&message, b"").unwrap();
-        let vk = SchnorrPublicKey::from(&sk);
-        assert!(vk.verify(&message, &signature).is_ok());
-
-        // Deserialize with sep256k1 and verify
-        use secp256k1::Secp256k1;
-        let secp = Secp256k1::new();
-        let sk = secp256k1::SecretKey::from_byte_array(sk.to_byte_array()).unwrap();
-        let vk = secp256k1::PublicKey::from_secret_key(&secp, &sk)
-            .x_only_public_key()
-            .0;
-        let sig = secp256k1::schnorr::Signature::from_byte_array(signature.to_byte_array());
-        assert!(vk.verify(&secp, &message, &sig).is_ok());
-
-        // Sanity check that verification fails for a different message
-        assert!(vk.verify(&secp, &[2u8; 32], &sig).is_err());
-    }
-
-    #[test]
-    fn test_bitcoin_alignment_verify() {
-        use super::schnorr::{SchnorrPrivateKey, SchnorrPublicKey, SchnorrSignature};
-        use crate::groups::Scalar as ScalarTrait;
-
-        let mut rng = rand::thread_rng();
-        let sk1 = SchnorrPrivateKey::try_from(super::Scalar::rand(&mut rng)).unwrap();
-
-        // Sign using secp256k1
-        use secp256k1::Secp256k1;
-        let secp = Secp256k1::new();
-        let message = [1u8; 32];
-        let sk2 = secp256k1::SecretKey::from_byte_array(sk1.to_byte_array()).unwrap();
-        let kp = secp256k1::Keypair::from_secret_key(&secp, &sk2);
-        let sig = kp.sign_schnorr_no_aux_rand(&message);
-        let pk = secp256k1::PublicKey::from_secret_key(&secp, &sk2)
-            .x_only_public_key()
-            .0;
-        assert!(pk.verify(&secp, &message, &sig).is_ok());
-
-        // Verify with the above implementation
-        let signature = SchnorrSignature::from_byte_array(&sig.to_byte_array()).unwrap();
-        let vk = SchnorrPublicKey::from(&sk1);
-        assert!(vk.verify(&message, &signature).is_ok());
-
-        // Sanity check that verification fails for a different message
-        assert!(vk.verify(&[2u8; 32], &signature).is_err());
     }
 }

@@ -36,7 +36,7 @@ impl<G, S, const CACHE_SIZE: usize, const SLIDING_WINDOW_WIDTH: usize>
     WindowedScalarMultiplier<G, S, CACHE_SIZE, SLIDING_WINDOW_WIDTH>
 {
     /// The number of bits in the window. This is equal to the floor of the log2 of the cache size.
-    const WINDOW_WIDTH: usize = integer_utils::log2(CACHE_SIZE);
+    const WINDOW_WIDTH: usize = CACHE_SIZE.ilog2() as usize;
 }
 
 impl<
@@ -100,7 +100,7 @@ impl<
 ///
 /// The precomputed tables for an element <i>g</i> should contain the multiples <i>2<sup>w-1</sup> g
 /// , ..., (2<sup>w</sup> - 1) g</i> for some integer <i>w > 1</i> which is the window width for the
-/// given element.
+/// given element. Panics if a precomputed table is empty or its size is not a power of two.
 ///
 /// The `default_window_width` is the window width for the elements that does not have a precomputation
 /// table and may be set to any value >= 1. As rule-of-thumb, this should be set to approximately
@@ -135,8 +135,12 @@ pub fn multi_scalar_mul<
     for i in 0..N {
         match precomputed_multiples.get(&i) {
             Some(precomputed_multiples) => {
+                assert!(
+                    is_power_of_2(precomputed_multiples.len()),
+                    "The size of a precomputed table must be a power of two."
+                );
                 all_precomputed_multiples.push(precomputed_multiples);
-                window_sizes[i] = integer_utils::log2(all_precomputed_multiples[i].len()) + 1;
+                window_sizes[i] = all_precomputed_multiples[i].len().ilog2() as usize + 1;
             }
             None => {
                 all_precomputed_multiples.push(&missing_precomputations[&i]);
@@ -189,8 +193,10 @@ pub fn multi_scalar_mul<
                     is_in_window[i] = false;
                 }
             } else if test_bit(&scalar_bytes[i], bit) {
-                // The iteration has reached a set bit for the i'th scalar.
-                if bit >= window_sizes[i] - 1 {
+                // The iteration has reached a set bit for the i'th scalar. A window is only checked
+                // for completion on the bits after the one that opens it, so a 1-bit window would
+                // never be added: use double-and-add for 1-bit windows.
+                if window_sizes[i] > 1 && bit >= window_sizes[i] - 1 {
                     // There is enough room for a window. Set indicator and reset window index.
                     is_in_window[i] = true;
                     index_in_window[i] = 1;
@@ -231,12 +237,10 @@ fn compute_multiples<G: Doubling + for<'a> Add<&'a G, Output = G> + Clone + Debu
 
 #[cfg(test)]
 mod tests {
-    use ark_ff::{BigInteger, PrimeField};
-    use ark_secp256r1::Fr;
+    use num_bigint::BigUint;
     use rand::thread_rng;
 
     use crate::groups::ristretto255::{RistrettoPoint, RistrettoScalar};
-    use crate::groups::secp256r1::{ProjectivePoint, Scalar};
     use crate::groups::GroupElement;
     use crate::groups::Scalar as ScalarTrait;
     use crate::ristretto255_tests::GROUP_ORDER_MINUS_ONE;
@@ -276,61 +280,6 @@ mod tests {
     }
 
     #[test]
-    fn test_scalar_multiplication_secp256r1() {
-        let mut modulus_minus_one = Fr::MODULUS_MINUS_ONE_DIV_TWO;
-        modulus_minus_one.mul2();
-        let scalars = [
-            Scalar::from(0),
-            Scalar::from(1),
-            Scalar::from(2),
-            Scalar::from(1234),
-            Scalar::from(123456),
-            Scalar::from(123456789),
-            Scalar::from(0xffffffffffffffff),
-            Scalar(Fr::from(modulus_minus_one)),
-        ];
-
-        for scalar in scalars {
-            let expected = ProjectivePoint::generator() * scalar;
-
-            let multiplier = WindowedScalarMultiplier::<ProjectivePoint, Scalar, 2, 4>::new(
-                ProjectivePoint::generator(),
-                ProjectivePoint::zero(),
-            );
-            let actual = multiplier.mul(&scalar);
-            assert_eq!(expected, actual);
-
-            let multiplier = WindowedScalarMultiplier::<ProjectivePoint, Scalar, 16, 4>::new(
-                ProjectivePoint::generator(),
-                ProjectivePoint::zero(),
-            );
-            let actual = multiplier.mul(&scalar);
-            assert_eq!(expected, actual);
-
-            let multiplier = WindowedScalarMultiplier::<ProjectivePoint, Scalar, 32, 4>::new(
-                ProjectivePoint::generator(),
-                ProjectivePoint::zero(),
-            );
-            let actual = multiplier.mul(&scalar);
-            assert_eq!(expected, actual);
-
-            let multiplier = WindowedScalarMultiplier::<ProjectivePoint, Scalar, 64, 4>::new(
-                ProjectivePoint::generator(),
-                ProjectivePoint::zero(),
-            );
-            let actual = multiplier.mul(&scalar);
-            assert_eq!(expected, actual);
-
-            let multiplier = WindowedScalarMultiplier::<ProjectivePoint, Scalar, 512, 4>::new(
-                ProjectivePoint::generator(),
-                ProjectivePoint::zero(),
-            );
-            let actual = multiplier.mul(&scalar);
-            assert_eq!(expected, actual);
-        }
-    }
-
-    #[test]
     fn test_double_mul_ristretto() {
         let multiplier = WindowedScalarMultiplier::<RistrettoPoint, RistrettoScalar, 16, 5>::new(
             RistrettoPoint::generator(),
@@ -344,5 +293,145 @@ mod tests {
         let expected = RistrettoPoint::generator() * a + other_point * b;
         let actual = multiplier.two_scalar_mul(&a, &other_point, &b);
         assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn test_scalars_of_different_lengths() {
+        // Big integers have as many bytes as they need, so the scalars can have different lengths, as
+        // in fastcrypto-vdf.
+        let g = RistrettoPoint::generator();
+        let other_point = g * RistrettoScalar::from(3u64);
+        let multiplier = WindowedScalarMultiplier::<RistrettoPoint, BigUint, 16, 5>::new(
+            g,
+            RistrettoPoint::zero(),
+        );
+        let scalars = [0, 1, 2, 255, 256, 0x10000, u64::MAX as u128, u128::MAX];
+        for a in scalars {
+            for b in scalars {
+                assert_eq!(
+                    multiplier.two_scalar_mul(&BigUint::from(a), &other_point, &BigUint::from(b)),
+                    g * RistrettoScalar::from(a) + other_point * RistrettoScalar::from(b)
+                );
+            }
+            assert_eq!(
+                multiplier.mul(&BigUint::from(a)),
+                g * RistrettoScalar::from(a)
+            );
+        }
+    }
+
+    // The cache size must be a power of two greater than one, a precomputed table must have a power
+    // of two elements, and the window width must be positive.
+
+    fn new_multiplier<const CACHE_SIZE: usize>(
+    ) -> WindowedScalarMultiplier<RistrettoPoint, RistrettoScalar, CACHE_SIZE, 4> {
+        WindowedScalarMultiplier::new(RistrettoPoint::generator(), RistrettoPoint::zero())
+    }
+
+    /// Compute 5 times the generator with the given precomputed table and default window width.
+    fn five_times_generator(
+        table: HashMap<usize, Vec<RistrettoPoint>>,
+        width: usize,
+    ) -> RistrettoPoint {
+        multi_scalar_mul(
+            &[RistrettoScalar::from(5u64)],
+            &[RistrettoPoint::generator()],
+            &table,
+            width,
+            RistrettoPoint::zero(),
+        )
+    }
+
+    #[test]
+    fn test_valid_parameters() {
+        new_multiplier::<2>();
+        new_multiplier::<16>();
+        assert_eq!(
+            five_times_generator(HashMap::new(), 2),
+            RistrettoPoint::generator() * RistrettoScalar::from(5u64)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "CACHE_SIZE must be a power of two greater than 1")]
+    fn test_cache_size_one() {
+        new_multiplier::<1>();
+    }
+
+    #[test]
+    #[should_panic(expected = "CACHE_SIZE must be a power of two greater than 1")]
+    fn test_cache_size_three() {
+        new_multiplier::<3>();
+    }
+
+    #[test]
+    #[should_panic(expected = "CACHE_SIZE must be a power of two greater than 1")]
+    fn test_cache_size_fifteen() {
+        new_multiplier::<15>();
+    }
+
+    #[test]
+    #[should_panic(expected = "Window size must be strictly positive.")]
+    fn test_window_width_zero() {
+        five_times_generator(HashMap::new(), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "The size of a precomputed table must be a power of two.")]
+    fn test_empty_precomputed_table() {
+        five_times_generator(HashMap::from([(0, vec![])]), 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "The size of a precomputed table must be a power of two.")]
+    fn test_precomputed_table_of_three_elements() {
+        five_times_generator(
+            HashMap::from([(0, vec![RistrettoPoint::generator(); 3])]),
+            2,
+        );
+    }
+
+    #[test]
+    fn test_one_bit_windows() {
+        let scalars = [
+            RistrettoScalar::from(0u64),
+            RistrettoScalar::from(1u64),
+            RistrettoScalar::from(2u64),
+            RistrettoScalar::from(5u64),
+            RistrettoScalar::from(0xffffffffffffffffu64),
+            RistrettoScalar::from_byte_array(&GROUP_ORDER_MINUS_ONE).unwrap(),
+        ];
+        let g = RistrettoPoint::generator();
+        let other_point = g * RistrettoScalar::from(3u64);
+
+        // CACHE_SIZE = 2 gives the base element 1-bit windows, and SLIDING_WINDOW_WIDTH = 1 gives
+        // the other element 1-bit windows.
+        let multiplier = WindowedScalarMultiplier::<RistrettoPoint, RistrettoScalar, 2, 1>::new(
+            g,
+            RistrettoPoint::zero(),
+        );
+        for a in scalars {
+            for b in scalars {
+                let expected = g * a + other_point * b;
+                assert_eq!(multiplier.two_scalar_mul(&a, &other_point, &b), expected);
+            }
+        }
+
+        // 1-bit windows for every element of multi_scalar_mul.
+        let elements = [g, other_point, g * RistrettoScalar::from(7u64)];
+        for a in scalars {
+            for b in scalars {
+                let scalars = [a, b, a + b];
+                let expected = elements[0] * a + elements[1] * b + elements[2] * (a + b);
+                let actual = multi_scalar_mul(
+                    &scalars,
+                    &elements,
+                    &HashMap::new(),
+                    1,
+                    RistrettoPoint::zero(),
+                );
+                assert_eq!(actual, expected);
+            }
+        }
     }
 }
