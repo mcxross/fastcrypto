@@ -3,7 +3,6 @@ plugins {
 }
 
 kotlin {
-    macosX64()
     macosArm64()
 
     sourceSets {
@@ -23,8 +22,5 @@ kotlin {
 }
 
 tasks.register("run") {
-    val arch = System.getProperty("os.arch").lowercase()
-    val isArm64 = arch.contains("aarch64") || arch.contains("arm64")
-    val runTask = if (isArm64) "runDebugExecutableMacosArm64" else "runDebugExecutableMacosX64"
-    dependsOn(runTask)
+    dependsOn("runDebugExecutableMacosArm64")
 }

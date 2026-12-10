@@ -1,0 +1,56 @@
+#!/bin/bash
+#
+# Checks that a local Maven repository holds a complete FastKrypto publication: every module, with
+# the native library for each platform bundled where consumers load it from.
+#
+# Usage: verify-kotlin-publication <maven repository> <version>
+#
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "${SCRIPT_DIR}/inc.functions.sh"
+
+repo="${1:?maven repository}"
+version="${2:?version}"
+base="${repo}/xyz/mcxross/fastkrypto"
+lib="libfastkrypto_uniffi"
+failures=0
+
+function check() {
+  if "${@:2}" >/dev/null 2>&1; then
+    approve "ok      $1"
+  else
+    warn "MISSING $1"
+    failures=$((failures + 1))
+  fi
+}
+
+function has_entry() {
+  unzip -l "$1" | grep -q " $2\$"
+}
+
+for module in fastkrypto fastkrypto-jvm fastkrypto-android fastkrypto-iosarm64 fastkrypto-iossimulatorarm64 \
+  fastkrypto-iosx64 fastkrypto-macosarm64 fastkrypto-linuxarm64 fastkrypto-linuxx64; do
+  check "${module} module" test -f "${base}/${module}/${version}/${module}-${version}.module"
+  check "${module} pom" test -f "${base}/${module}/${version}/${module}-${version}.pom"
+done
+
+jar="${base}/fastkrypto-jvm/${version}/fastkrypto-jvm-${version}.jar"
+for dir in darwin-aarch64/${lib}.dylib darwin-x86-64/${lib}.dylib linux-aarch64/${lib}.so linux-x86-64/${lib}.so; do
+  check "jvm jar ${dir}" has_entry "${jar}" "${dir}"
+done
+
+aar="${base}/fastkrypto-android/${version}/fastkrypto-android-${version}.aar"
+for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+  check "android aar jni/${abi}" has_entry "${aar}" "jni/${abi}/${lib}.so"
+done
+
+for target in iosarm64:ios_arm64 iossimulatorarm64:ios_simulator_arm64 iosx64:ios_x64 macosarm64:macos_arm64; do
+  module="fastkrypto-${target%%:*}"
+  klib="${base}/${module}/${version}/${module}-${version}-cinterop-rust.klib"
+  check "${module} klib ${lib}.a" has_entry "${klib}" "default/targets/${target#*:}/included/${lib}.a"
+done
+
+if [[ ${failures} -ne 0 ]]; then
+  die "${failures} check(s) failed"
+fi
+approve "Publication ${version} is complete"

@@ -1,9 +1,14 @@
-import fastkrypto.buildlogic.BuildJvmNativeLibsTask
 import fastkrypto.buildlogic.PrepareJvmNativeResourcesTask
+import gobley.gradle.Variant
 import gobley.gradle.cargo.dsl.linux
 import gobley.gradle.cargo.dsl.mingw
+import gobley.gradle.cargo.tasks.CargoBuildTask
 import gobley.gradle.cargo.tasks.CargoTask
+import gobley.gradle.cargo.tasks.RustUpTargetAddTask
 import gobley.gradle.rust.dsl.RustExtension
+import gobley.gradle.rust.targets.RustAndroidTarget
+import gobley.gradle.uniffi.tasks.BuildUniffiBindingsTask
+import gobley.gradle.uniffi.tasks.InstallUniffiBindgenTask
 import java.io.File
 import org.gradle.internal.os.OperatingSystem
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
@@ -25,6 +30,10 @@ version = (project.findProperty("fastkrypto.version") as String?) ?: "0.2.0-SNAP
 uniffi {
   generateFromLibrary {
     packageName.set("xyz.mcxross.fastkrypto")
+    // Read the UniFFI metadata from a build the publication needs anyway. Gobley otherwise makes a
+    // separate Android debug build just for this.
+    build.set(RustAndroidTarget.Arm64)
+    variant.set(Variant.Release)
   }
 }
 
@@ -47,7 +56,6 @@ kotlin {
   iosX64()
   iosArm64()
   iosSimulatorArm64()
-  macosX64()
   macosArm64()
   linuxX64()
   linuxArm64()
@@ -98,6 +106,16 @@ val jvmNativeResourceDirs =
     "x86_64-apple-darwin" to "darwin-x86-64",
     "aarch64-unknown-linux-gnu" to "linux-aarch64",
     "x86_64-unknown-linux-gnu" to "linux-x86-64",
+  )
+
+// The JVM jar bundles the same libraries the Kotlin/Native targets use: `cargo rustc --lib` builds
+// both crate types, so each target is compiled once.
+val jvmNativeCargoTasks =
+  mapOf(
+    "aarch64-apple-darwin" to "cargoBuildMacOSArm64Release",
+    "x86_64-apple-darwin" to "cargoBuildMacOSX64Release",
+    "aarch64-unknown-linux-gnu" to "cargoBuildLinuxArm64Release",
+    "x86_64-unknown-linux-gnu" to "cargoBuildLinuxX64Release",
   )
 
 val jvmNativeLibNames =
@@ -162,14 +180,10 @@ extensions.configure<RustExtension> {
 }
 
 val buildJvmNativeLibs =
-  tasks.register<BuildJvmNativeLibsTask>("buildJvmNativeLibs") {
+  tasks.register("buildJvmNativeLibs") {
     group = "build"
     description = "Builds Rust cdylib(s) for JVM JNA loading."
-    targets.set(configuredJvmTargets)
-    workingDir.set(layout.projectDirectory)
-    cargoPath.set(resolvedCargoPath)
-    rustcPath.set(resolvedRustcPath)
-    notCompatibleWithConfigurationCache("Executes cargo builds.")
+    dependsOn(configuredJvmTargets.get().map { tasks.named(jvmNativeCargoTasks.getValue(it)) })
   }
 
 val prepareJvmNativeResources =
@@ -180,9 +194,9 @@ val prepareJvmNativeResources =
     libNames.set(jvmNativeLibNames)
     projectDir.set(layout.projectDirectory)
     outputDir.set(layout.buildDirectory.dir("generated/jvmNativeResources"))
-    // The custom Cargo task intentionally has no declared outputs. Always refresh the resources so
-    // a same-version local/publication build cannot pair new UniFFI Kotlin bindings with an older
-    // native library (which otherwise fails at runtime with a missing checksum symbol).
+    // Always refresh the resources so a same-version local/publication build cannot pair new UniFFI
+    // Kotlin bindings with an older native library (which otherwise fails at runtime with a missing
+    // checksum symbol).
     outputs.upToDateWhen { false }
     notCompatibleWithConfigurationCache("Copies native artifacts.")
   }
@@ -224,12 +238,26 @@ tasks.withType<CargoTask>().configureEach {
 }
 
 cargo {
+  // Kotlin/Native publications embed this build, so it must be optimized. Gobley defaults to Debug.
+  nativeVariant.set(Variant.Release)
+  // Publishing resolves Gobley's JVM runtime jars too; use the release builds it already has.
+  jvmVariant.set(Variant.Release)
   builds.linux {
     embedRustLibrary.set(false)
   }
   builds.mingw {
     embedRustLibrary.set(false)
   }
+}
+
+// The release workflow builds the Rust libraries and UniFFI bindings in parallel jobs, then hands
+// them to the publishing job, which sets this property so it doesn't build them again.
+if (providers.gradleProperty("fastkrypto.prebuiltRust").orNull.toBoolean()) {
+  tasks.withType<CargoBuildTask>().configureEach { enabled = false }
+  tasks.withType<RustUpTargetAddTask>().configureEach { enabled = false }
+  tasks.withType<InstallUniffiBindgenTask>().configureEach { enabled = false }
+  tasks.withType<BuildUniffiBindingsTask>().configureEach { enabled = false }
+  cleanUniffiBindings.configure { enabled = false }
 }
 
 android {
@@ -287,7 +315,8 @@ mavenPublishing {
     }
   }
 
-  publishToMavenCentral(automaticRelease = true)
+  // Return once Maven Central accepts the upload instead of waiting ~15 minutes for it to publish.
+  publishToMavenCentral(automaticRelease = true, validateDeployment = false)
 
   if (enableSigning) {
     signAllPublications()

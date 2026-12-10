@@ -2,22 +2,85 @@ name: Kotlin Release
 on:
   push:
     branches: [ main ]
+  # Pull requests that change the release build run it end to end, without publishing.
   pull_request:
     branches: [ main ]
+    paths:
+      - '.github/workflows/release.yml'
+      - 'scripts/release'
+      - 'scripts/verify-kotlin-publication'
+      - 'kotlin/*.gradle.kts'
+      - 'kotlin/lib/*.gradle.kts'
+      - 'kotlin/buildSrc/**'
+      - 'kotlin/gradle.properties'
+      - 'kotlin/gradle/**'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
 
 jobs:
-  release:
-    name: Kotlin Release
-    runs-on: macos-latest
-    if: github.ref == 'refs/heads/main'
-    environment: Sonatype
-    env:
-      ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.SONATYPE_USERNAME }}
-      ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.SONATYPE_PASSWORD }}
-      ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.SONATYPE_SIGNING_KEY }}
-      ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.SONATYPE_SIGNING_KEY_PASSWORD }}
+  plan:
+    name: Find release commit
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.find.outputs.commit }}
+      publish: ${{ steps.find.outputs.publish }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          # The release script walks the history of merged branches.
+          fetch-depth: 0
+      - name: Find release commit
+        id: find
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            commit=$(bash scripts/release --find)
+            publish=true
+          else
+            commit=${GITHUB_SHA}
+            publish=false
+          fi
+          echo "commit=${commit}" >> "$GITHUB_OUTPUT"
+          echo "publish=${publish}" >> "$GITHUB_OUTPUT"
+          echo "Release commit: ${commit:-none}, publish: ${publish}"
+
+  # Each job compiles the Rust library for a few targets; they run in parallel and hand the
+  # libraries to the publish job.
+  build:
+    name: Build ${{ matrix.name }}
+    needs: plan
+    if: needs.plan.outputs.commit != ''
+    runs-on: macos-latest
+    strategy:
+      matrix:
+        include:
+          - name: android-arm
+            rust-targets: aarch64-linux-android,armv7-linux-androideabi
+            # UniFFI generates the Kotlin bindings from the Android arm64 library.
+            tasks: :lib:cargoBuildAndroidArm64Release :lib:cargoBuildAndroidArmV7Release :lib:buildUniffiBindings
+          - name: android-x86
+            rust-targets: x86_64-linux-android,i686-linux-android
+            tasks: :lib:cargoBuildAndroidX64Release :lib:cargoBuildAndroidX86Release
+          - name: ios
+            rust-targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+            tasks: :lib:cargoBuildIosArm64Release :lib:cargoBuildIosSimulatorArm64Release :lib:cargoBuildIosX64Release
+          - name: macos
+            # x86_64 is only bundled in the JVM jar; Kotlin/Native no longer supports macosX64.
+            rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
+            tasks: :lib:cargoBuildMacOSArm64Release :lib:cargoBuildMacOSX64Release
+          - name: linux
+            rust-targets: aarch64-unknown-linux-gnu,x86_64-unknown-linux-gnu
+            tasks: :lib:cargoBuildLinuxArm64Release :lib:cargoBuildLinuxX64Release
+            zig: true
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
       - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
@@ -25,9 +88,10 @@ jobs:
           java-version: 17
       - name: Set up Rust 1.96.1
         uses: dtolnay/rust-toolchain@1.96.1
-      - name: Install Rust targets
-        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu
+        with:
+          targets: ${{ matrix.rust-targets }}
       - name: Resolve Zig download (pinned)
+        if: matrix.zig
         run: |
           python3 - <<'PY'
           import json
@@ -49,63 +113,83 @@ jobs:
               f.write(f"ZIG_URL={tarball}\n")
               f.write(f"ZIG_DIR={dirname}\n")
           PY
-
+      # The Linux targets link and archive with Zig, through the wrappers in kotlin/lib/.cargo.
       - name: Install Zig for cross-linking
+        if: matrix.zig
         run: |
-          curl -fL "$ZIG_URL" -o zig.tar.xz
-          tar -xf zig.tar.xz
-          echo "$PWD/$ZIG_DIR" >> "$GITHUB_PATH"
-      - name: Configure Zig CC wrappers
-        run: |
-          set -euo pipefail
-          WRAPPER_DIR="${RUNNER_TEMP}/zig-cc"
-          mkdir -p "$WRAPPER_DIR"
-
-          cat > "${WRAPPER_DIR}/zig-cc-aarch64-linux-gnu" <<'SH'
-          #!/usr/bin/env bash
-          args=()
-          for arg in "$@"; do
-              [[ $arg == --target=* ]] && continue
-              args+=("$arg")
-          done
-          exec zig cc -target aarch64-linux-gnu "${args[@]}"
-          SH
-
-          cat > "${WRAPPER_DIR}/zig-cc-x86_64-linux-gnu" <<'SH'
-          #!/usr/bin/env bash
-          args=()
-          for arg in "$@"; do
-              [[ $arg == --target=* ]] && continue
-              args+=("$arg")
-          done
-          exec zig cc -target x86_64-linux-gnu "${args[@]}"
-          SH
-
-          # macOS ar/ranlib can't index ELF objects; archive Linux C dependencies (blst) with Zig.
-          printf '#!/usr/bin/env bash\nexec zig ar "$@"\n' > "${WRAPPER_DIR}/zig-ar"
-          printf '#!/usr/bin/env bash\nexec zig ranlib "$@"\n' > "${WRAPPER_DIR}/zig-ranlib"
-
-          chmod +x "${WRAPPER_DIR}/zig-cc-"* "${WRAPPER_DIR}/zig-ar" "${WRAPPER_DIR}/zig-ranlib"
-
-          {
-            echo "CC_aarch64_unknown_linux_gnu=${WRAPPER_DIR}/zig-cc-aarch64-linux-gnu"
-            echo "CXX_aarch64_unknown_linux_gnu=${WRAPPER_DIR}/zig-cc-aarch64-linux-gnu"
-            echo "AR_aarch64_unknown_linux_gnu=${WRAPPER_DIR}/zig-ar"
-            echo "RANLIB_aarch64_unknown_linux_gnu=${WRAPPER_DIR}/zig-ranlib"
-            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=${WRAPPER_DIR}/zig-cc-aarch64-linux-gnu"
-            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-target -C link-arg=aarch64-linux-gnu"
-
-            echo "CC_x86_64_unknown_linux_gnu=${WRAPPER_DIR}/zig-cc-x86_64-linux-gnu"
-            echo "CXX_x86_64_unknown_linux_gnu=${WRAPPER_DIR}/zig-cc-x86_64-linux-gnu"
-            echo "AR_x86_64_unknown_linux_gnu=${WRAPPER_DIR}/zig-ar"
-            echo "RANLIB_x86_64_unknown_linux_gnu=${WRAPPER_DIR}/zig-ranlib"
-            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=${WRAPPER_DIR}/zig-cc-x86_64-linux-gnu"
-            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-target -C link-arg=x86_64-linux-gnu"
-          } >> "$GITHUB_ENV"
-      - name: Grant execute permissions to publish script
-        run: chmod +x ../scripts/release
+          curl -fL "$ZIG_URL" -o "$RUNNER_TEMP/zig.tar.xz"
+          tar -xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$ZIG_DIR" >> "$GITHUB_PATH"
+      - name: Cache Gradle
+        uses: ./.github/actions/cache-gradle
+      # Without the build cache, Cargo always writes the libraries this job uploads.
+      - name: Build Rust libraries
         working-directory: kotlin
+        run: ./gradlew ${{ matrix.tasks }} -PincludeSamples=false --no-build-cache
+      - name: Upload Rust libraries
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-${{ matrix.name }}
+          # Paths are kept relative to the repository root, where the publish job restores them.
+          # Android ships only the shared library, and iOS only the static one.
+          path: |
+            target/*/release/libfastkrypto_uniffi.a
+            target/*/release/libfastkrypto_uniffi.so
+            target/*/release/libfastkrypto_uniffi.dylib
+            !target/*-linux-android*/release/libfastkrypto_uniffi.a
+            !target/*-apple-ios*/release/libfastkrypto_uniffi.dylib
+            kotlin/lib/build/taskOutputCache/cargoBuild*Release/
+            kotlin/lib/build/generated/uniffi/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: ${{ needs.plan.outputs.publish == 'true' && 'Publish to Maven Central' || 'Assemble publication' }}
+    needs: [ plan, build ]
+    runs-on: macos-latest
+    environment: ${{ needs.plan.outputs.publish == 'true' && 'Sonatype' || '' }}
+    env:
+      PUBLISH: ${{ needs.plan.outputs.publish }}
+      # Use the libraries and bindings from the build jobs instead of compiling them again.
+      GRADLE_ARGS: -Pfastkrypto.prebuiltRust=true -PincludeSamples=false --no-configuration-cache
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      # Gradle still asks Cargo for the crate metadata while configuring the build.
+      - name: Set up Rust 1.96.1
+        uses: dtolnay/rust-toolchain@1.96.1
+      - name: Cache Konan
+        uses: ./.github/actions/cache-konan
+      - name: Cache Gradle
+        uses: ./.github/actions/cache-gradle
+      - name: Download Rust libraries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: rust-*
+          merge-multiple: true
+      # Signs the artifacts only when publishing; pull request runs never receive the secrets.
+      - name: Assemble publication
+        working-directory: kotlin
+        env:
+          ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ needs.plan.outputs.publish == 'true' && secrets.SONATYPE_SIGNING_KEY || '' }}
+          ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ needs.plan.outputs.publish == 'true' && secrets.SONATYPE_SIGNING_KEY_PASSWORD || '' }}
+        run: ./gradlew publishToMavenLocal $GRADLE_ARGS -PenableSigning=$PUBLISH -Dmaven.repo.local="$RUNNER_TEMP/m2"
+      - name: Verify publication
+        run: |
+          version=$(grep '^fastkrypto.version=' kotlin/gradle.properties | cut -d= -f2)
+          bash scripts/verify-kotlin-publication "$RUNNER_TEMP/m2" "${version}"
       - name: Publish to Sonatype (Maven Central)
-        shell: bash
-        run: ../scripts/release
+        if: needs.plan.outputs.publish == 'true'
         working-directory: kotlin
+        env:
+          ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.SONATYPE_USERNAME }}
+          ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.SONATYPE_PASSWORD }}
+          ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.SONATYPE_SIGNING_KEY }}
+          ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.SONATYPE_SIGNING_KEY_PASSWORD }}
+        run: ./gradlew publishAndReleaseToMavenCentral $GRADLE_ARGS

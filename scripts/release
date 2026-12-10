@@ -2,6 +2,8 @@
 #
 # Script to publish a library in case a release commit is discovered
 #
+# With --find, only prints the release commit to publish (nothing when there is none).
+#
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "${SCRIPT_DIR}/inc.functions.sh"
@@ -16,33 +18,45 @@ function is_release_commit() {
   fi
 }
 
+function find_release_commit() {
+  local git_head_commit=$(git rev-parse HEAD)
+  local git_last_merge_commit=$(git log -1 --format=%H --merges)
+
+  if [[ ${git_head_commit} == "${git_last_merge_commit}" ]]; then
+    # HEAD is a merge commit, check commits on merged branch for a release commit by
+    # finding common ancestor and by iterating all commits from that branch
+    local git_branch_parent_commits=($(git log -1 --merges --pretty=format:%P))
+    local git_branch_merge_base_commit=$(git merge-base --all ${git_branch_parent_commits[0]} ${git_branch_parent_commits[1]})
+
+    for commit in $(git log --pretty=%H ${git_branch_merge_base_commit}..${git_branch_parent_commits[1]}); do
+      if is_release_commit "${commit}"; then
+        echo "${commit}"
+        return
+      fi
+    done
+  elif is_release_commit "${git_head_commit}"; then
+    echo "${git_head_commit}"
+  fi
+}
+
 # Let's roll
-git_head_commit=$(git rev-parse HEAD)
-git_last_merge_commit=$(git log -1 --format=%H --merges)
+release_commit=$(find_release_commit)
 
-if [[ ${git_head_commit} == "${git_last_merge_commit}" ]]; then
-  # HEAD is a merge commit, check commits on merged branch for a release commit by
-  # finding common ancestor and by iterating all commits from that branch
-  git_branch_parent_commits=($(git log -1 --merges --pretty=format:%P))
-  git_branch_merge_base_commit=$(git merge-base --all ${git_branch_parent_commits[0]} ${git_branch_parent_commits[1]})
-
-  for commit in $(git log --pretty=%H ${git_branch_merge_base_commit}..${git_branch_parent_commits[1]}); do
-    if is_release_commit "${commit}"; then
-      approve "Release commit found in branch at ${commit}, publishing..."
-      # Checkout release commit and build exactly that...
-      safe git checkout "${commit}"
-      # Ensure we have perms
-      safe chmod +x ./gradlew
-      safe ./gradlew publishAndReleaseToMavenCentral --no-configuration-cache
-      safe git checkout "${git_head_commit}"
-      exit 0
-    fi
-  done
-elif is_release_commit "${git_head_commit}"; then
-  approve "Release commit found at HEAD (${git_head_commit}), publishing..."
-  safe chmod +x ./gradlew
-  safe ./gradlew publishAndReleaseToMavenCentral --no-configuration-cache
+if [[ "${1}" == "--find" ]]; then
+  echo "${release_commit}"
   exit 0
 fi
 
-warn "No release commit, skipping..."
+if [[ -z "${release_commit}" ]]; then
+  warn "No release commit, skipping..."
+  exit 0
+fi
+
+git_head_commit=$(git rev-parse HEAD)
+approve "Release commit found at ${release_commit}, publishing..."
+# Checkout release commit and build exactly that...
+safe git checkout "${release_commit}"
+# Ensure we have perms
+safe chmod +x ./gradlew
+safe ./gradlew publishAndReleaseToMavenCentral --no-configuration-cache
+safe git checkout "${git_head_commit}"
